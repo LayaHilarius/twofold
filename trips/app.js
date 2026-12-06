@@ -1,16 +1,18 @@
-// Twofold Trips — a day-by-day trip planner for two.
-// Open access: no login. Trip data lives in its own Firestore collections
-// (openTrips / openTripPhotos), separate from Twofold's encrypted money data.
+// Twofold Trips — a live, shared day-by-day trip planner for two.
+// No login. Everything is stored as small separate records (one per to-do, place,
+// plan item, photo, comment) with field-level merges, so two people can edit the
+// same day at the same time without overwriting each other.
 import { FIREBASE_CONFIG } from '../js/config.js';
 import { LocalStore, FirebaseStore } from '../js/store.js';
 import { parseItinerary, splitTime } from './parse.js';
 
 const S = {
-  store: null, recs: new Map(), cache: new Map(), unsub: null, view: 'boot',
-  photoURL: new Map(), pendingImport: null, loaded: false,
+  store: null, recs: new Map(), unsub: null, view: 'boot', loaded: false,
+  photoURL: new Map(), pendingImport: null, pendingRender: false, flash: new Set(),
+  showHeadsup: new Set(), lastPresence: 0, undo: null, dragging: false,
 };
-let P = null;   // planner collection (trips + days)
-let PH = null;  // planner photos collection
+let D = null;   // tripData collection (all records)
+let PH = null;  // openTripPhotos collection (image bytes)
 
 const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet');
@@ -18,6 +20,8 @@ const $toast = document.getElementById('toast');
 
 const LOOKS = [['matching', 'Matching'], ['snow', 'Snow-day'], ['cozy', 'Cozy'], ['dressy', 'Dressy']];
 const EMOJIS = ['🏔️', '🏖️', '🏝️', '🏙️', '🌲', '⛩️', '🕌', '🏕️', '🚗', '✈️', '🚆', '❄️', '🌸', '🎒'];
+const REACTIONS = ['❤️', '🔥', '😍', '👀'];
+const KIND_WORD = { plan: 'a plan item', place: 'a place', todo: 'a to-do', photo: 'an outfit photo', comment: 'a message', day: 'a day', trip: 'a trip' };
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -31,8 +35,6 @@ function newId() {
 }
 function bytesToB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); }
 function b64ToBytes(b64) { const bin = atob(b64); const u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); return u8; }
-const NAMES_ID = 'names';
-function names() { const n = S.recs.get(NAMES_ID); return { a: (n && n.a) || 'Me', b: (n && n.b) || 'Partner' }; }
 function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -47,12 +49,14 @@ function fmt(s, opts) { return s ? parseDate(s).toLocaleDateString('en-IN', opts
 const fmtShort = (s) => fmt(s, { day: 'numeric', month: 'short' });
 const fmtDay = (s) => fmt(s, { weekday: 'short', day: 'numeric', month: 'short' });
 function daysUntil(s) { return Math.round((parseDate(s) - parseDate(todayStr())) / 86400000); }
-function toast(msg) {
-  $toast.textContent = msg; $toast.classList.add('show');
-  clearTimeout(toast.t); toast.t = setTimeout(() => $toast.classList.remove('show'), 2400);
-}
 function pad2(n) { return String(n).padStart(2, '0'); }
-// Turn emails and phone numbers in already-escaped text into links
+function ago(ts) {
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
 function linkify(escaped) {
   return escaped
     .replace(/([\w.+-]+@[\w-]+\.[\w.]+)/g, '<a href="mailto:$1">$1</a>')
@@ -62,54 +66,120 @@ function mapLink(place, trip) {
   const q = encodeURIComponent([place, trip && trip.destination].filter(Boolean).join(', '));
   return `https://maps.apple.com/?q=${q}`;
 }
+function toast(msg, action) {
+  $toast.innerHTML = `<span>${esc(msg)}</span>${action ? `<button data-act="${action.act}">${esc(action.label)}</button>` : ''}`;
+  $toast.classList.toggle('has-action', !!action);
+  $toast.classList.add('show');
+  clearTimeout(toast.t); toast.t = setTimeout(() => $toast.classList.remove('show'), action ? 5500 : 2600);
+}
+
+/* ---------- who's using this phone ---------- */
+(function readAsParam() {
+  const m = location.search.match(/[?&]as=(a|b)/);
+  if (m) sessionStorage.setItem('tt_me', m[1]);
+})();
+function me() { try { return sessionStorage.getItem('tt_me') || localStorage.getItem('tt_me') || ''; } catch { return ''; } }
+function setMe(w) { try { localStorage.setItem('tt_me', w); sessionStorage.removeItem('tt_me'); } catch { /* ignore */ } }
+const other = (w) => (w === 'a' ? 'b' : 'a');
+function names() { const n = S.recs.get('names'); return { a: (n && n.a) || 'Me', b: (n && n.b) || 'Partner' }; }
+const nameOf = (w) => names()[w] || 'Someone';
 
 /* ------------------------------------------------------------------ */
 /* Data                                                                */
 /* ------------------------------------------------------------------ */
-const trips = () => [...S.recs.values()].filter((r) => r.kind === 'trip')
-  .sort((a, b) => (a.start || '9').localeCompare(b.start || '9'));
-const daysOf = (tripId) => [...S.recs.values()].filter((r) => r.kind === 'day' && r.tripId === tripId)
-  .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-
-async function save(obj, quiet) {
-  obj.id = obj.id || newId();
-  obj.updatedAt = Date.now();
-  const data = JSON.stringify(obj);
-  S.cache.set(obj.id, { data, obj });
-  S.recs.set(obj.id, obj);
-  if (!quiet) render();
-  P.put({ id: obj.id, data, updatedAt: obj.updatedAt }).catch((e) => syncError(e));
-  return obj;
+const all = (kind) => [...S.recs.values()].filter((r) => r.kind === kind);
+const trips = () => all('trip').sort((a, b) => (a.start || '9').localeCompare(b.start || '9'));
+const daysOf = (tripId) => all('day').filter((d) => d.tripId === tripId).sort(byOrder);
+const itemsOf = (kind, dayId) => all(kind).filter((x) => x.dayId === dayId).sort(byOrder);
+function byOrder(a, b) { return (a.order ?? 0) - (b.order ?? 0) || (a.createdAt || 0) - (b.createdAt || 0); }
+function nextOrder(list) { return list.length ? Math.max(...list.map((x) => x.order ?? 0)) + 1 : 0; }
+function orderAfter(list, item) {
+  const i = list.indexOf(item);
+  if (i < 0) return nextOrder(list);
+  const n = list[i + 1];
+  return n ? ((item.order ?? 0) + (n.order ?? 0)) / 2 : (item.order ?? 0) + 1;
 }
-function removeRec(id) {
-  S.recs.delete(id); S.cache.delete(id);
-  P.remove(id).catch((e) => syncError(e));
+
+function deepMerge(a, b) {
+  const out = { ...(a || {}) };
+  for (const [k, v] of Object.entries(b)) {
+    if (v === undefined) continue;
+    out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' ? deepMerge(out[k], v) : v;
+  }
+  return out;
+}
+
+// Write only the fields that changed. Applied locally at once, synced in the background.
+function patch(id, fields, opts = {}) {
+  const stamp = { ...fields, by: me() || '', updatedAt: Date.now() };
+  delete stamp.id;
+  S.recs.set(id, deepMerge(S.recs.get(id) || { id }, stamp));
+  if (!opts.quiet) render();
+  D.patch(id, stamp).catch(syncError);
+  return S.recs.get(id);
+}
+function create(kind, fields, opts) {
+  const { id: given, ...rest } = fields;
+  const id = given || newId();
+  patch(id, { kind, createdAt: Date.now(), ...rest }, opts);
+  return S.recs.get(id);
+}
+// Delete with Undo. `afterGone` runs only if Undo isn't pressed (e.g. delete photo files).
+function removeMany(ids, label, afterGone) {
+  const copies = ids.map((id) => S.recs.get(id)).filter(Boolean);
+  ids.forEach((id) => { S.recs.delete(id); D.remove(id).catch(syncError); });
+  render();
+  if (!label || !copies.length) { if (afterGone) afterGone(); return; }
+  S.undo = copies;
+  toast(`${label} deleted`, { act: 'undo', label: 'Undo' });
+  if (afterGone) setTimeout(() => { if (S.undo === copies) afterGone(); }, 7000);
 }
 function syncError(e) {
   if (e && e.code === 'permission-denied') return renderRulesNeeded();
-  toast(`Not saved: ${(e && (e.code || e.message)) || e}`);
+  toast(`Couldn’t sync: ${(e && (e.code || e.message)) || e}`);
 }
 
+// Snapshot from the server/cache: everything, every time.
 function onRaw(raw) {
+  const prev = S.recs;
   const next = new Map();
-  for (const r of raw) {
-    const c = S.cache.get(r.id);
-    if (c && c.data === r.data) { next.set(r.id, c.obj); continue; }
-    try {
-      const obj = JSON.parse(r.data);
-      obj.id = r.id;
-      S.cache.set(r.id, { data: r.data, obj });
-      next.set(r.id, obj);
-    } catch { /* skip broken record */ }
+  for (const r of raw) next.set(r.id, { ...r });
+  if (S.loaded) {
+    const mine = me();
+    const changes = [];
+    next.forEach((r, id) => {
+      if (r.kind === 'presence' || !r.by || r.by === mine) return;
+      const p = prev.get(id);
+      if (p && p.updatedAt === r.updatedAt) return;
+      changes.push({ r, isNew: !p, wasDone: p && p.done });
+      S.flash.add(id);
+    });
+    if (changes.length) toast(describe(changes));
   }
   S.recs = next;
+  const first = !S.loaded;
   S.loaded = true;
-  if (S.pendingImport) { const p = S.pendingImport; S.pendingImport = null; importSheet(p); }
+  if (first) {
+    setTimeout(() => pingPresence(true), 0);
+    if (S.pendingImport) { const p = S.pendingImport; S.pendingImport = null; importSheet(p); }
+    else if (!me()) askWho();
+  }
   render();
 }
 
+function describe(changes) {
+  const c = changes[0];
+  const who = nameOf(c.r.by);
+  if (changes.length > 1) return `${who} made ${changes.length} changes`;
+  const label = c.r.text || c.r.name || c.r.title || '';
+  if (c.isNew) return `${who} added ${KIND_WORD[c.r.kind] || 'something'}${label ? `: ${label}` : ''}`;
+  if (c.r.done !== undefined && c.r.done !== c.wasDone) return `${who} ${c.r.done ? 'ticked' : 'unticked'} ${label}`;
+  if (c.r.kind === 'photo') return `${who} reacted to an outfit`;
+  return `${who} edited ${label || KIND_WORD[c.r.kind] || 'something'}`;
+}
+
 /* ------------------------------------------------------------------ */
-/* Boot (no login)                                                      */
+/* Boot                                                                */
 /* ------------------------------------------------------------------ */
 async function boot() {
   gateMsg('Opening…', true);
@@ -118,16 +188,71 @@ async function boot() {
   try { await S.store.init(); } catch {
     return gateMsg('Couldn’t load. Check your internet and try again.', false, true);
   }
-  P = S.store.col('openTrips');
+  D = S.store.col('tripData');
   PH = S.store.col('openTripPhotos');
   S.view = 'main';
   render();
-  S.unsub = P.subscribe(onRaw, (e) => syncError(e));
+  S.unsub = D.subscribe(onRaw, syncError);
+  migrateOld();
+  setInterval(() => pingPresence(), 25000);
+  // refresh "edited 2m ago" and presence without interrupting typing
+  setInterval(() => { if (S.view === 'main' && !$sheet.classList.contains('open')) render(); }, 30000);
 }
 
+// One-time move from the earlier planner format (one JSON blob per day)
+function migrateOld() {
+  const old = S.store.col('openTrips');
+  let done = false;
+  let stop = null;
+  stop = old.subscribe((list) => {
+    if (done) return;
+    done = true;
+    setTimeout(() => { try { if (stop) stop(); } catch { /* ignore */ } }, 0);
+    if (!list.length) return;
+    let moved = 0;
+    for (const r of list) {
+      let o; try { o = JSON.parse(r.data); } catch { continue; }
+      const id = r.id;
+      const q = { quiet: true };
+      if (o.kind === 'names' || id === 'names') { if (!S.recs.has('names')) patch('names', { kind: 'names', a: o.a || 'Me', b: o.b || 'Partner' }, q); }
+      else if (o.kind === 'trip') { patch(id, { kind: 'trip', name: o.name || '', destination: o.destination || '', start: o.start || '', emoji: o.emoji || '🧳', info: o.info || '', createdAt: o.updatedAt || Date.now() }, q); moved++; }
+      else if (o.kind === 'day') {
+        const look = {}; (o.look || []).forEach((k) => { look[k] = true; });
+        const outf = o.outfits || {};
+        patch(id, { kind: 'day', tripId: o.tripId, order: o.order ?? 0, title: o.title || '', stay: o.stay || '', headsup: o.headsup || '', notes: o.notes || '', look, noteA: (outf.a || {}).note || '', noteB: (outf.b || {}).note || '' }, q);
+        const base = { tripId: o.tripId, dayId: id };
+        (o.plan || []).forEach((x, i) => patch(x.id || newId(), { kind: 'plan', ...base, order: i, time: x.time || '', text: x.text || '' }, q));
+        (o.places || []).forEach((x, i) => patch(x.id || newId(), { kind: 'place', ...base, order: i, name: x.name || '', note: x.note || '', done: !!x.done }, q));
+        (o.todos || []).forEach((x, i) => patch(x.id || newId(), { kind: 'todo', ...base, order: i, text: x.text || '', done: !!x.done, assignee: '' }, q));
+        ['a', 'b'].forEach((w) => ((outf[w] || {}).photos || []).forEach((p, i) => patch(p.id, { kind: 'photo', ...base, who: w, order: i, reactions: {} }, q)));
+      }
+    }
+    list.forEach((r) => old.remove(r.id).catch(() => {}));
+    render();
+    if (moved) toast(`Moved ${moved} trip${moved === 1 ? '' : 's'} to live editing`);
+  }, () => { done = true; });
+}
+
+/* ---------- presence ---------- */
+function pingPresence(force) {
+  const w = me();
+  if (!w || !D || document.hidden) return;
+  const { tripId, page } = route();
+  const now = Date.now();
+  if (!force && now - S.lastPresence < 20000) return;
+  S.lastPresence = now;
+  D.patch(`presence-${w}`, { kind: 'presence', who: w, tripId: tripId || '', page: page || 0, at: now, by: w, updatedAt: now }).catch(() => {});
+}
+function partnerHere() {
+  const w = me();
+  if (!w) return null;
+  const p = S.recs.get(`presence-${other(w)}`);
+  return p && Date.now() - (p.at || 0) < 70000 ? p : null;
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pingPresence(true); });
+
 /* ---------- gate screens ---------- */
-const LOGO = '<div class="logo">🏔️</div>';
-function gate(inner) { S.view = 'gate'; $app.innerHTML = `<div class="gate">${LOGO}${inner}</div>`; }
+function gate(inner) { S.view = 'gate'; $app.innerHTML = `<div class="gate"><div class="logo">🏔️</div>${inner}</div>`; }
 function gateMsg(msg, spin, retry) {
   gate(`<p class="muted center">${esc(msg)}</p>${spin ? '<div class="spinner"></div>' : ''}${retry ? '<button class="btn primary" data-act="reload">Try again</button>' : ''}`);
 }
@@ -138,8 +263,21 @@ function renderRulesNeeded() {
     <button class="btn primary" data-act="reload">I’ve published them</button>`);
 }
 
+function askWho() {
+  const n = names();
+  openSheet('Who’s using this phone?', `
+    <div class="stack">
+      <p class="muted">So your partner can see who changed what.</p>
+      <div class="whopick">
+        <button class="whobtn" data-act="set-me" data-who="a">${avatar('a')}${esc(n.a)}</button>
+        <button class="whobtn" data-act="set-me" data-who="b">${avatar('b')}${esc(n.b)}</button>
+      </div>
+      <button class="btn link" data-act="names-edit">Change names</button>
+    </div>`);
+}
+
 /* ------------------------------------------------------------------ */
-/* Routing: #/  ·  #/t/<tripId>/<page>  (page 0 = overview, 1..n = days) */
+/* Routing                                                             */
 /* ------------------------------------------------------------------ */
 function route() {
   const m = location.hash.match(/^#\/t\/([^/]+)(?:\/(\d+))?/);
@@ -147,16 +285,35 @@ function route() {
 }
 function go(tripId, page = 0) {
   const h = tripId ? `#/t/${tripId}/${page}` : '#/';
-  if (location.hash !== h) location.hash = h; else render();
+  if (location.hash !== h) location.hash = h; else renderNow();
 }
-window.addEventListener('hashchange', () => { if (!readImportFromHash()) { render(); window.scrollTo(0, 0); } });
+window.addEventListener('hashchange', () => {
+  if (readImportFromHash()) return;
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  renderNow(); window.scrollTo(0, 0); pingPresence(true);
+});
 
+/* ------------------------------------------------------------------ */
+/* Rendering (never while you're typing)                                */
+/* ------------------------------------------------------------------ */
+function isEditing() {
+  const a = document.activeElement;
+  return !!(a && $app.contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !['checkbox', 'radio', 'file', 'button'].includes(a.type))));
+}
 function render() {
   if (S.view !== 'main') return;
+  if (isEditing() || S.dragging) { S.pendingRender = true; return; }
+  renderNow();
+}
+document.addEventListener('focusout', () => setTimeout(() => { if (S.pendingRender && !isEditing() && !S.dragging) renderNow(); }, 60));
+
+function renderNow() {
+  if (S.view !== 'main') return;
+  S.pendingRender = false;
   if (!S.loaded) { $app.innerHTML = '<div class="gate"><div class="spinner"></div></div>'; return; }
   const { tripId, page } = route();
   const trip = tripId && S.recs.get(tripId);
-  if (!trip) { $app.innerHTML = viewTrips(); return; }
+  if (!trip || trip.kind !== 'trip') { $app.innerHTML = viewTrips(); finish(); return; }
   const days = daysOf(trip.id);
   const pg = Math.min(page, days.length);
   $app.innerHTML = `
@@ -166,49 +323,88 @@ function render() {
     </div>`;
   const chip = document.querySelector('.chips .on');
   if (chip) chip.scrollIntoView({ inline: 'center', block: 'nearest' });
-  hydratePhotos();
+  finish();
 }
+function finish() {
+  document.querySelectorAll('textarea.auto').forEach(autosize);
+  hydratePhotos();
+  if (S.flash.size) {
+    S.flash.forEach((id) => document.querySelectorAll(`[data-rid="${CSS.escape(id)}"]`).forEach((el) => el.classList.add('flash')));
+    S.flash.clear();
+  }
+}
+function autosize(t) { t.style.height = 'auto'; t.style.height = `${t.scrollHeight}px`; }
 
 /* ------------------------------------------------------------------ */
 /* Views                                                               */
 /* ------------------------------------------------------------------ */
+function avatar(w, extra = '') {
+  if (!w) return '';
+  return `<span class="av av-${w} ${extra}" title="${esc(nameOf(w))}">${esc(nameOf(w).slice(0, 1).toUpperCase())}</span>`;
+}
+
+// An input that saves itself as you type: data-id = record, data-f = field
+function field(rec, f, { tag = 'input', cls = '', ph = '', type = 'text', rows = 1, enter = '' } = {}) {
+  const v = rec[f] ?? '';
+  const attrs = `data-id="${rec.id}" data-f="${f}" placeholder="${esc(ph)}"${enter ? ` data-enter="${enter}"` : ''}`;
+  if (tag === 'textarea') return `<textarea class="ed auto ${cls}" ${attrs} rows="${rows}">${esc(v)}</textarea>`;
+  return `<input class="ed ${cls}" ${attrs} type="${type}" value="${esc(v)}" autocomplete="off">`;
+}
+
 function viewTrips() {
   const list = trips();
-  const upcoming = list.filter((t) => !t.start || daysUntil(addDays(t.start, Math.max(0, daysOf(t.id).length - 1))) >= 0);
+  const lastDay = (t) => addDays(t.start, Math.max(0, daysOf(t.id).length - 1));
+  const upcoming = list.filter((t) => !t.start || daysUntil(lastDay(t)) >= 0);
   const past = list.filter((t) => !upcoming.includes(t)).reverse();
+  const p = partnerHere();
   const card = (t) => {
     const n = daysOf(t.id).length;
     const d = t.start ? daysUntil(t.start) : null;
-    return `<a class="tripcard" href="#/t/${t.id}/0">
+    const todos = all('todo').filter((x) => x.tripId === t.id);
+    return `<a class="tripcard" href="#/t/${t.id}/0" data-rid="${t.id}">
       <span class="tc-emoji">${esc(t.emoji || '🧳')}</span>
-      <span class="tc-body"><span class="tc-name">${esc(t.name)}</span>
-        <span class="tc-sub">${esc(t.destination || '')}${t.start ? ` · ${fmtShort(t.start)} – ${fmtShort(addDays(t.start, Math.max(0, n - 1)))}` : ''} · ${n} day${n === 1 ? '' : 's'}</span></span>
+      <span class="tc-body"><span class="tc-name">${esc(t.name || 'Untitled trip')}</span>
+        <span class="tc-sub">${esc(t.destination || '')}${t.start ? ` · ${fmtShort(t.start)} – ${fmtShort(lastDay(t))}` : ''} · ${n} day${n === 1 ? '' : 's'}</span>
+        ${todos.length ? `<span class="tc-sub">✓ ${todos.filter((x) => x.done).length}/${todos.length} to-dos done</span>` : ''}</span>
+      ${p && p.tripId === t.id ? avatar(p.who, 'live') : ''}
       ${d != null && d > 0 ? `<span class="tc-count"><b>${d}</b>days to go</span>` : d === 0 ? '<span class="tc-count"><b>🎉</b>today</span>' : ''}
     </a>`;
   };
+  const w = me();
   return `
     <div class="home">
       <header class="hometop"><div><p class="kicker">Twofold</p><h1 class="serif">Our trips</h1></div>
         <a class="btn small ghost" href="../">‹ Money</a></header>
+      ${p ? `<p class="presence-line">${avatar(p.who, 'live')} ${esc(nameOf(p.who))} is here now</p>` : ''}
       ${upcoming.length ? upcoming.map(card).join('') : '<div class="empty"><p>No trips yet</p><p class="muted small">Create one, or paste an itinerary from your travel agent.</p></div>'}
       <button class="btn primary wide" data-act="trip-new">+ New trip</button>
       ${past.length ? `<h2 class="sec">Past trips</h2>${past.map(card).join('')}` : ''}
-      <button class="names-btn" data-act="names-edit">👫 ${esc(names().a)} &amp; ${esc(names().b)} · <span>Edit names</span></button>
+      <p class="whoami">
+        ${w ? `On this phone: ${avatar(w)} <b>${esc(nameOf(w))}</b> · <button data-act="ask-who">switch</button>` : '<button data-act="ask-who">Tell us who you are</button>'}
+        · <button data-act="names-edit">edit names</button>
+      </p>
     </div>`;
 }
 
 function topbar(trip, days, pg) {
+  const p = partnerHere();
+  const there = p && p.tripId === trip.id ? p : null;
   return `
     <header class="topbar">
       <div class="tb-row">
         <a class="back" href="#/">‹ Trips</a>
-        <span class="tb-title">${esc(trip.emoji || '')} ${esc(trip.name)}</span>
-        <span class="tb-spacer"></span>
+        <span class="tb-title">${esc(trip.emoji || '')} ${esc(trip.name || 'Trip')}</span>
+        <span class="tb-right">${there ? avatar(there.who, 'live') : ''}</span>
       </div>
+      ${there ? `<p class="presence-mini">${esc(nameOf(there.who))} is on ${there.page ? `Day ${there.page}` : 'the overview'} right now</p>` : ''}
       <nav class="chips">
-        <a class="chip ${pg === 0 ? 'on' : ''}" href="#/t/${trip.id}/0">Overview</a>
-        ${days.map((d, i) => `<a class="chip ${pg === i + 1 ? 'on' : ''}" href="#/t/${trip.id}/${i + 1}">
-          <b>Day ${i + 1}</b>${trip.start ? `<span>${fmtShort(addDays(trip.start, i))}</span>` : ''}</a>`).join('')}
+        <a class="chip ${pg === 0 ? 'on' : ''}" href="#/t/${trip.id}/0"><b>Overview</b>${there && there.page === 0 ? '<i class="pdot"></i>' : ''}</a>
+        ${days.map((d, i) => {
+          const left = itemsOf('todo', d.id).filter((x) => !x.done).length;
+          return `<a class="chip ${pg === i + 1 ? 'on' : ''}" href="#/t/${trip.id}/${i + 1}">
+            <b>Day ${i + 1}</b>${trip.start ? `<span>${fmtShort(addDays(trip.start, i))}</span>` : ''}
+            ${there && there.page === i + 1 ? '<i class="pdot"></i>' : ''}${left ? `<em>${left}</em>` : ''}</a>`;
+        }).join('')}
       </nav>
     </header>`;
 }
@@ -217,9 +413,8 @@ function viewOverview(trip, days) {
   const n = days.length;
   const end = trip.start ? addDays(trip.start, Math.max(0, n - 1)) : '';
   const d = trip.start ? daysUntil(trip.start) : null;
-  const todos = days.flatMap((x) => x.todos || []);
+  const todos = all('todo').filter((x) => x.tripId === trip.id);
   const done = todos.filter((t) => t.done).length;
-  // group consecutive nights at the same stay
   const stays = [];
   days.forEach((x, i) => {
     const s = (x.stay || '').trim();
@@ -227,114 +422,163 @@ function viewOverview(trip, days) {
     const last = stays[stays.length - 1];
     if (last && last.name === s && last.to === i - 1) last.to = i; else stays.push({ name: s, from: i, to: i });
   });
+  const mineOpen = todos.filter((t) => !t.done && t.assignee && t.assignee === me());
+  const contacts = (trip.info || '').match(/[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s-]{8,}\d/g) || [];
   return `
-    <section class="hero">
-      <p class="kicker">${esc(trip.destination || 'Trip')}</p>
-      <h1 class="serif big">${esc(trip.name)}</h1>
-      <p class="muted">${trip.start ? `${fmt(trip.start, { weekday: 'short', day: 'numeric', month: 'long' })} – ${fmt(end, { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric' })}` : 'No dates yet'} · ${n} day${n === 1 ? '' : 's'}</p>
+    <section class="hero" data-rid="${trip.id}">
+      <button class="emoji-btn" data-act="emoji" data-id="${trip.id}" aria-label="Change icon">${esc(trip.emoji || '🧳')}</button>
+      ${field(trip, 'destination', { cls: 'kicker-in', ph: 'Where to?' })}
+      ${field(trip, 'name', { tag: 'textarea', cls: 'serif big', ph: 'Trip name' })}
+      <div class="daterow"><span class="label">Starts</span>${field(trip, 'start', { type: 'date', cls: 'date-in' })}
+        <span class="muted small">${n} day${n === 1 ? '' : 's'}${end ? ` · until ${fmtDay(end)}` : ''}</span></div>
       ${d != null && d > 0 ? `<p class="countdown">${d} days to go</p>` : d === 0 ? '<p class="countdown">Starts today ✨</p>' : ''}
     </section>
 
     ${todos.length ? `<section class="card">
       <div class="row-between"><span class="label">To-dos across the trip</span><b>${done}/${todos.length}</b></div>
       <span class="bar"><span style="width:${(done / todos.length) * 100}%"></span></span>
+      ${mineOpen.length ? `<p class="small muted mt8">${avatar(me())} ${mineOpen.length} on you: ${mineOpen.slice(0, 3).map((t) => esc(t.text)).join(' · ')}${mineOpen.length > 3 ? '…' : ''}</p>` : ''}
     </section>` : ''}
 
     <h2 class="sec">Days</h2>
     <section class="card list">
-      ${days.map((x, i) => `
-        <a class="dayrow" href="#/t/${trip.id}/${i + 1}">
+      ${days.map((x, i) => {
+        const td = itemsOf('todo', x.id);
+        const ph = itemsOf('photo', x.id).length;
+        const msgs = itemsOf('comment', x.id).length;
+        return `<a class="dayrow" href="#/t/${trip.id}/${i + 1}" data-rid="${x.id}">
           <span class="dr-num">${pad2(i + 1)}</span>
           <span class="dr-body"><span class="dr-title">${esc(x.title || `Day ${i + 1}`)}</span>
-            <span class="dr-sub">${trip.start ? fmtDay(addDays(trip.start, i)) : ''}${x.stay ? ` · 🛏 ${esc(x.stay)}` : ''}</span></span>
+            <span class="dr-sub">${trip.start ? fmtDay(addDays(trip.start, i)) : ''}${x.stay ? ` · 🛏 ${esc(x.stay)}` : ''}</span>
+            ${td.length || ph || msgs ? `<span class="dr-meta">${td.length ? `✓ ${td.filter((t) => t.done).length}/${td.length}` : ''}${ph ? ` · 📷 ${ph}` : ''}${msgs ? ` · 💬 ${msgs}` : ''}</span>` : ''}</span>
           <span class="dr-go">›</span>
-        </a>`).join('')}
+        </a>`;
+      }).join('')}
     </section>
     <button class="btn wide" data-act="day-add" data-trip="${trip.id}" data-after="${n}">+ Add a day</button>
 
     ${stays.length ? `<h2 class="sec">Where we’re staying</h2>
       <section class="card list">${stays.map((s) => `
         <div class="srow"><span>🛏</span><span class="grow"><b>${esc(s.name)}</b>
-          <span class="muted small">${trip.start ? `${fmtShort(addDays(trip.start, s.from))}${s.to > s.from ? ` – ${fmtShort(addDays(trip.start, s.to + 1))}` : ` – ${fmtShort(addDays(trip.start, s.from + 1))}`}` : `Day ${s.from + 1}${s.to > s.from ? `–${s.to + 1}` : ''}`}</span></span></div>`).join('')}
+          <span class="muted small">${trip.start ? `${fmtShort(addDays(trip.start, s.from))} – ${fmtShort(addDays(trip.start, s.to + 1))}` : `Day ${s.from + 1}${s.to > s.from ? `–${s.to + 1}` : ''}`}</span></span></div>`).join('')}
       </section>` : ''}
 
-    <div class="sec-head"><h2 class="sec">Trip details</h2><button class="edit" data-act="trip-edit" data-trip="${trip.id}">Edit</button></div>
-    <section class="card">${trip.info ? `<p class="prewrap">${linkify(esc(trip.info))}</p>` : '<p class="muted small">Package, bookings, contacts, PNRs… tap Edit.</p>'}</section>
+    <h2 class="sec">Trip details</h2>
+    <section class="card">
+      ${field(trip, 'info', { tag: 'textarea', cls: 'plain-in', ph: 'Package, price, hotels, agent contacts, PNRs…', rows: 3 })}
+      ${contacts.length ? `<p class="links-row">${contacts.map((c) => linkify(esc(c))).join('')}</p>` : ''}
+    </section>
 
-    <div class="pager">
-      <span></span>
-      ${n ? `<a class="btn primary" href="#/t/${trip.id}/1">Start with Day 1 ›</a>` : ''}
-    </div>`;
+    <div class="pager"><span></span>${n ? `<a class="btn primary" href="#/t/${trip.id}/1">Start with Day 1 ›</a>` : ''}</div>
+    <div class="dayfoot"><span></span><button class="btn link small danger" data-act="trip-del" data-id="${trip.id}">Delete this trip</button></div>`;
 }
 
 function viewDay(trip, day, pg, total) {
   const date = trip.start ? addDays(trip.start, pg - 1) : '';
-  const plan = day.plan || [];
-  const places = day.places || [];
-  const todos = day.todos || [];
-  const look = day.look || [];
+  const plan = itemsOf('plan', day.id);
+  const places = itemsOf('place', day.id);
+  const todos = itemsOf('todo', day.id);
+  const comments = itemsOf('comment', day.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const look = day.look || {};
+  const w = me();
+  const showHeads = day.headsup || S.showHeadsup.has(day.id);
+  // latest change on this day by anyone
+  const dayRecs = [day, ...plan, ...places, ...todos, ...itemsOf('photo', day.id)];
+  const latest = dayRecs.reduce((m, r) => ((r.updatedAt || 0) > (m.updatedAt || 0) ? r : m), {});
+
   const outfit = (who) => {
-    const o = (day.outfits || {})[who] || {};
-    const photos = o.photos || [];
+    const photos = itemsOf('photo', day.id).filter((p) => p.who === who);
     return `
       <div class="outfit">
-        <p class="who"><span class="dot dot-${who}"></span>${esc(names()[who])}</p>
+        <p class="who">${avatar(who)}${esc(nameOf(who))}</p>
         <div class="pgrid">
-          ${photos.map((p) => `<button class="ph" data-act="photo-view" data-day="${day.id}" data-who="${who}" data-pid="${p.id}"><img data-pid="${p.id}" alt="Outfit photo"></button>`).join('')}
+          ${photos.map((p) => {
+            const rx = Object.entries(p.reactions || {}).filter(([, v]) => v);
+            const mineR = (p.reactions || {})[w];
+            return `<div class="ph" data-rid="${p.id}">
+              <button class="ph-open" data-act="photo-view" data-id="${p.id}"><img data-pid="${p.id}" alt="Outfit photo"></button>
+              <button class="ph-heart ${mineR ? 'on' : ''}" data-act="react" data-id="${p.id}" data-r="❤️" aria-label="React">${mineR || '♡'}</button>
+              ${rx.length ? `<span class="ph-rx">${rx.map(([k, v]) => `<i title="${esc(nameOf(k))}">${v}</i>`).join('')}</span>` : ''}
+            </div>`;
+          }).join('')}
           <label class="ph add"><span>＋</span><small>Photo</small><input type="file" accept="image/*" multiple hidden data-upload="1" data-day="${day.id}" data-who="${who}"></label>
         </div>
-        <button class="onote ${o.note ? '' : 'muted'}" data-act="outfit-note" data-day="${day.id}" data-who="${who}">${o.note ? esc(o.note) : '+ What I’m wearing'}</button>
+        ${field(day, who === 'a' ? 'noteA' : 'noteB', { tag: 'textarea', cls: 'onote', ph: 'What I’m wearing…' })}
       </div>`;
   };
-  const sec = (title, act, extra = '') => `<div class="sec-head"><h2 class="sec">${title}</h2>${act ? `<button class="edit" data-act="${act}" data-day="${day.id}">Edit</button>` : ''}${extra}</div>`;
+  const tools = (r) => `<span class="handle" data-drag="1" aria-label="Drag to reorder">⋮⋮</span>
+    <button class="x" data-act="item-del" data-id="${r.id}" aria-label="Delete">×</button>`;
 
   return `
-    <section class="hero day">
+    <section class="hero day" data-rid="${day.id}">
       <p class="kicker">Day ${pad2(pg)}${date ? ` · ${fmt(date, { weekday: 'long', day: 'numeric', month: 'short' })}` : ''}</p>
-      <h1 class="serif big">${esc(day.title || `Day ${pg}`)}</h1>
-      <button class="edit corner" data-act="day-edit" data-day="${day.id}">Edit</button>
+      ${field(day, 'title', { tag: 'textarea', cls: 'serif big', ph: `What’s Day ${pg} about?` })}
+      ${latest.by && latest.updatedAt ? `<p class="edited">${avatar(latest.by)} last edit ${ago(latest.updatedAt)}</p>` : ''}
     </section>
 
-    <button class="stay ${day.stay ? '' : 'empty-stay'}" data-act="day-edit" data-day="${day.id}">
+    <div class="stay" data-rid="${day.id}">
       <span class="stay-ico">🛏</span>
-      <span class="grow"><span class="label">Tonight</span><b>${day.stay ? esc(day.stay) : 'Add where you’re staying'}</b></span>
-    </button>
+      <span class="grow"><span class="label">Tonight</span>${field(day, 'stay', { cls: 'stay-in', ph: 'Where are you staying?' })}</span>
+    </div>
 
-    ${day.headsup ? `<section class="headsup"><b>Heads-up</b><p>${esc(day.headsup)}</p></section>` : ''}
+    ${showHeads ? `<section class="headsup"><b>Heads-up</b>${field(day, 'headsup', { tag: 'textarea', cls: 'heads-in', ph: 'Roads may close after snowfall…' })}</section>`
+      : `<button class="add-heads" data-act="show-heads" data-day="${day.id}">⚠︎ Add a heads-up</button>`}
 
-    ${sec('Plan', 'plan-edit')}
-    ${plan.length ? `<ol class="timeline ${plan.some((p) => p.time) ? '' : 'no-times'}">${plan.map((p) => `
-      <li><span class="t-time">${esc(p.time || '')}</span><span class="t-dot"></span><span class="t-text">${esc(p.text)}</span></li>`).join('')}</ol>`
-      : '<div class="empty small-empty"><p class="muted small">Nothing planned yet. Tap Edit.</p></div>'}
+    <div class="sec-head"><h2 class="sec">Plan</h2><span class="sec-note">${plan.length > 1 ? 'hold ⋮⋮ to reorder' : ''}</span></div>
+    <ol class="timeline">
+      ${plan.map((p) => `
+        <li class="titem" data-rid="${p.id}">
+          ${field(p, 'time', { type: 'time', cls: `t-time ${p.time ? '' : 'empty'}` })}
+          <span class="t-dot"></span>
+          ${field(p, 'text', { tag: 'textarea', cls: 't-text', ph: 'What’s happening?', enter: 'plan' })}
+          ${tools(p)}
+        </li>`).join('')}
+      <li class="tadd"><button data-act="add-item" data-kind="plan" data-day="${day.id}">+ Add to plan</button></li>
+    </ol>
 
-    ${sec('Places to cover', 'places-edit')}
-    ${places.length ? `<section class="card list">${places.map((p) => `
-      <div class="prow ${p.done ? 'done' : ''}">
-        <button class="tick" data-act="place-toggle" data-day="${day.id}" data-id="${p.id}" aria-label="Visited">${p.done ? '✓' : ''}</button>
-        <span class="grow"><span class="p-name">${esc(p.name)}</span>${p.note ? `<span class="muted small">${esc(p.note)}</span>` : ''}</span>
-        <a class="maplink" href="${mapLink(p.name, trip)}" target="_blank" rel="noopener">Map</a>
-      </div>`).join('')}</section>`
-      : '<div class="empty small-empty"><p class="muted small">No places yet. Tap Edit.</p></div>'}
+    <div class="sec-head"><h2 class="sec">Places to cover</h2><span class="sec-note">${places.length ? `${places.filter((p) => p.done).length}/${places.length} visited` : ''}</span></div>
+    <section class="card list">
+      ${places.map((p) => `
+        <div class="prow ${p.done ? 'done' : ''}" data-rid="${p.id}">
+          <button class="tick" data-act="toggle" data-id="${p.id}" aria-label="Visited">${p.done ? '✓' : ''}</button>
+          <span class="grow">${field(p, 'name', { cls: 'p-name', ph: 'Place', enter: 'place' })}${field(p, 'note', { cls: 'p-note', ph: 'Add a note' })}</span>
+          ${p.name ? `<a class="maplink" href="${mapLink(p.name, trip)}" target="_blank" rel="noopener">Map</a>` : ''}
+          ${tools(p)}
+        </div>`).join('')}
+      <button class="rowadd" data-act="add-item" data-kind="place" data-day="${day.id}">+ Add a place</button>
+    </section>
 
     <div class="sec-head"><h2 class="sec">What we’re wearing</h2></div>
     <section class="card">
-      <div class="looks">${LOOKS.map(([k, l]) => `<button class="look ${look.includes(k) ? 'on' : ''}" data-act="look" data-day="${day.id}" data-look="${k}">${l}</button>`).join('')}</div>
+      <div class="looks">${LOOKS.map(([k, l]) => `<button class="look ${look[k] ? 'on' : ''}" data-act="look" data-day="${day.id}" data-look="${k}">${l}</button>`).join('')}</div>
       <div class="outfits">${outfit('a')}${outfit('b')}</div>
     </section>
 
-    ${sec('To-do')}
+    <div class="sec-head"><h2 class="sec">To-do</h2><span class="sec-note">${todos.length ? `${todos.filter((t) => t.done).length}/${todos.length} done` : ''}</span></div>
     <section class="card list">
       ${todos.map((t) => `
-        <div class="prow ${t.done ? 'done' : ''}">
-          <button class="tick" data-act="todo-toggle" data-day="${day.id}" data-id="${t.id}" aria-label="Done">${t.done ? '✓' : ''}</button>
-          <span class="grow p-name">${esc(t.text)}</span>
-          <button class="x" data-act="todo-del" data-day="${day.id}" data-id="${t.id}" aria-label="Remove">×</button>
+        <div class="prow ${t.done ? 'done' : ''}" data-rid="${t.id}">
+          <button class="tick" data-act="toggle" data-id="${t.id}" aria-label="Done">${t.done ? '✓' : ''}</button>
+          <span class="grow">${field(t, 'text', { tag: 'textarea', cls: 'p-name', ph: 'To-do', enter: 'todo' })}</span>
+          <button class="assign" data-act="assign" data-id="${t.id}" aria-label="Assign">${t.assignee ? avatar(t.assignee) : '<span class="av av-none">+</span>'}</button>
+          ${tools(t)}
         </div>`).join('')}
-      <form class="todo-add" data-day="${day.id}"><input class="input" name="text" placeholder="Add a to-do" maxlength="160" autocomplete="off"><button class="btn small" type="submit">Add</button></form>
+      <button class="rowadd" data-act="add-item" data-kind="todo" data-day="${day.id}">+ Add a to-do</button>
     </section>
 
-    ${sec('Notes', 'notes-edit')}
-    <section class="card">${day.notes ? `<p class="prewrap">${linkify(esc(day.notes))}</p>` : '<p class="muted small">Food to try, booking numbers, reminders…</p>'}</section>
+    <h2 class="sec">Notes</h2>
+    <section class="card">${field(day, 'notes', { tag: 'textarea', cls: 'plain-in', ph: 'Food to try, booking numbers, reminders…', rows: 2 })}</section>
+
+    <h2 class="sec">Chat about this day</h2>
+    <section class="card chat">
+      ${comments.length ? comments.map((c) => `
+        <div class="msg ${c.who === w ? 'mine' : ''}" data-rid="${c.id}">
+          ${c.who !== w ? avatar(c.who) : ''}
+          <div class="bubble"><p>${linkify(esc(c.text))}</p><span>${esc(nameOf(c.who))} · ${ago(c.createdAt || c.updatedAt)}</span></div>
+          ${c.who === w ? `<button class="x" data-act="item-del" data-id="${c.id}" aria-label="Delete">×</button>` : ''}
+        </div>`).join('') : '<p class="muted small">Ideas, questions, “should we skip this?”…</p>'}
+      <form class="chat-add" data-day="${day.id}"><input class="input" name="text" placeholder="Message" maxlength="1000" autocomplete="off"><button class="btn small primary" type="submit">Send</button></form>
+    </section>
 
     <div class="pager">
       <a class="btn" href="#/t/${trip.id}/${pg - 1}">‹ ${pg === 1 ? 'Overview' : `Day ${pg - 1}`}</a>
@@ -347,7 +591,134 @@ function viewDay(trip, day, pg, total) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Photos (compressed on the phone, encrypted, synced)                  */
+/* Inline editing                                                      */
+/* ------------------------------------------------------------------ */
+const pendingEdits = new Map();
+function queueEdit(el) {
+  const key = `${el.dataset.id}|${el.dataset.f}`;
+  clearTimeout(pendingEdits.get(key));
+  pendingEdits.set(key, setTimeout(() => commitEdit(el), 500));
+}
+function commitEdit(el) {
+  const key = `${el.dataset.id}|${el.dataset.f}`;
+  clearTimeout(pendingEdits.get(key)); pendingEdits.delete(key);
+  const rec = S.recs.get(el.dataset.id);
+  if (!rec) return;
+  const v = el.value;
+  if ((rec[el.dataset.f] ?? '') === v) return;
+  patch(rec.id, { [el.dataset.f]: v }, { quiet: true });
+}
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!el.classList || !el.classList.contains('ed')) return;
+  if (el.tagName === 'TEXTAREA') autosize(el);
+  queueEdit(el);
+});
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.classList && el.classList.contains('ed')) {
+    commitEdit(el);
+    if (el.type === 'date' || el.type === 'time') { el.blur(); renderNow(); }
+    return;
+  }
+  if (el.dataset && el.dataset.upload) uploadPhotos(el.dataset.day, el.dataset.who, [...el.files]);
+});
+document.addEventListener('focusout', (e) => { const el = e.target; if (el.classList && el.classList.contains('ed')) commitEdit(el); });
+
+// Enter = new item below; Backspace on an empty item = delete it
+document.addEventListener('keydown', (e) => {
+  const el = e.target;
+  if (!el.dataset || !el.dataset.enter) return;
+  const rec = S.recs.get(el.dataset.id);
+  if (!rec) return;
+  const f = rec.kind === 'place' ? 'name' : 'text';
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    commitEdit(el);
+    const list = itemsOf(rec.kind, rec.dayId);
+    const created = newItem(rec.kind, rec.dayId, { order: orderAfter(list, S.recs.get(rec.id)) });
+    focusLater(created.id, f);
+  } else if (e.key === 'Backspace' && el.value === '' && el.dataset.f === f) {
+    e.preventDefault();
+    const list = itemsOf(rec.kind, rec.dayId);
+    const prev = list[list.indexOf(rec) - 1];
+    removeMany([rec.id]);
+    if (prev) focusLater(prev.id, f, true); else { el.blur(); renderNow(); }
+  }
+});
+function focusLater(id, f, atEnd) {
+  const a = document.activeElement;
+  if (a && a.blur) a.blur();
+  renderNow();
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`.ed[data-id="${CSS.escape(id)}"][data-f="${f}"]`);
+    if (!el) return;
+    el.focus();
+    if (atEnd && el.setSelectionRange) el.setSelectionRange(el.value.length, el.value.length);
+  });
+}
+function newItem(kind, dayId, extra = {}) {
+  const day = S.recs.get(dayId);
+  const base = { tripId: day.tripId, dayId, order: extra.order ?? nextOrder(itemsOf(kind, dayId)) };
+  const fields = { plan: { time: '', text: '' }, place: { name: '', note: '', done: false }, todo: { text: '', done: false, assignee: '' } }[kind];
+  return create(kind, { ...fields, ...extra, ...base }, { quiet: true });
+}
+
+/* ------------------------------------------------------------------ */
+/* Drag to reorder (touch + mouse), via the ⋮⋮ handle                  */
+/* ------------------------------------------------------------------ */
+document.addEventListener('pointerdown', (e) => {
+  const h = e.target.closest('[data-drag]');
+  if (!h) return;
+  const row = h.closest('[data-rid]');
+  const listEl = row && row.parentElement;
+  if (!row || !listEl) return;
+  e.preventDefault();
+  const rows = [...listEl.children].filter((r) => r.dataset && r.dataset.rid);
+  const rects = rows.map((r) => r.getBoundingClientRect());
+  const from = rows.indexOf(row);
+  const startY = e.clientY;
+  let to = from;
+  S.dragging = true;
+  row.classList.add('dragging');
+  document.body.classList.add('drag-active');
+  try { h.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  const move = (ev) => {
+    const dy = ev.clientY - startY;
+    row.style.transform = `translateY(${dy}px)`;
+    const y = rects[from].top + rects[from].height / 2 + dy;
+    to = rects.findIndex((r) => y < r.top + r.height / 2);
+    if (to < 0) to = rects.length - 1;
+    const shift = rects[from].height;
+    rows.forEach((r, i) => {
+      if (r === row) return;
+      r.style.transform = from < to && i > from && i <= to ? `translateY(${-shift}px)` : from > to && i >= to && i < from ? `translateY(${shift}px)` : '';
+    });
+  };
+  const up = () => {
+    h.removeEventListener('pointermove', move);
+    h.removeEventListener('pointerup', up);
+    h.removeEventListener('pointercancel', up);
+    rows.forEach((r) => { r.style.transform = ''; });
+    row.classList.remove('dragging');
+    document.body.classList.remove('drag-active');
+    window.getSelection && window.getSelection().removeAllRanges();
+    S.dragging = false;
+    if (to === from) { renderNow(); return; }
+    const recs = rows.map((r) => S.recs.get(r.dataset.rid));
+    const moving = recs[from];
+    const rest = recs.filter((_, i) => i !== from);
+    const before = rest[to - 1], after = rest[to];
+    const order = before && after ? ((before.order ?? 0) + (after.order ?? 0)) / 2 : before ? (before.order ?? 0) + 1 : (after.order ?? 0) - 1;
+    patch(moving.id, { order });
+  };
+  h.addEventListener('pointermove', move);
+  h.addEventListener('pointerup', up);
+  h.addEventListener('pointercancel', up);
+});
+
+/* ------------------------------------------------------------------ */
+/* Photos                                                              */
 /* ------------------------------------------------------------------ */
 async function compress(file) {
   let src;
@@ -372,44 +743,56 @@ async function compress(file) {
 async function uploadPhotos(dayId, who, files) {
   if (!files.length) return;
   toast(`Adding ${files.length} photo${files.length === 1 ? '' : 's'}…`);
-  const added = [];
+  const day = S.recs.get(dayId);
+  let order = nextOrder(itemsOf('photo', dayId).filter((p) => p.who === who));
+  let ok = 0;
   for (const f of files) {
     try {
       const bytes = await compress(f);
       const pid = newId();
       await PH.put({ id: pid, b64: bytesToB64(bytes), updatedAt: Date.now() });
       S.photoURL.set(pid, URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })));
-      added.push({ id: pid });
+      create('photo', { id: pid, tripId: day.tripId, dayId, who, order: order++, reactions: {} });
+      ok++;
     } catch (e) {
       if (e && e.code === 'permission-denied') return renderRulesNeeded();
       toast(`A photo couldn’t be added: ${e.message || e}`);
     }
   }
-  const day = S.recs.get(dayId);
-  if (!day || !added.length) return;
-  const outfits = { ...(day.outfits || {}) };
-  const o = { ...(outfits[who] || {}) };
-  o.photos = [...(o.photos || []), ...added];
-  outfits[who] = o;
-  await save({ ...day, outfits });
-  toast('Photo added');
+  if (ok) {
+    const a = document.activeElement;
+    if (a && a.blur && $app.contains(a)) a.blur();
+    renderNow();
+    toast(ok === 1 ? 'Photo added' : `${ok} photos added`);
+  }
 }
 
 async function photoURL(pid) {
   if (S.photoURL.has(pid)) return S.photoURL.get(pid);
   const rec = await PH.get(pid);
-  if (!rec) return null;
-  const bytes = b64ToBytes(rec.b64);
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+  if (!rec || !rec.b64) return null;
+  const url = URL.createObjectURL(new Blob([b64ToBytes(rec.b64)], { type: 'image/jpeg' }));
   S.photoURL.set(pid, url);
   return url;
 }
-
 function hydratePhotos() {
   document.querySelectorAll('img[data-pid]').forEach(async (img) => {
     try { const u = await photoURL(img.dataset.pid); if (u) img.src = u; else img.closest('.ph').classList.add('missing'); }
-    catch { img.closest('.ph').classList.add('missing'); }
+    catch { const ph = img.closest('.ph'); if (ph) ph.classList.add('missing'); }
   });
+}
+
+function photoViewer(id) {
+  const p = S.recs.get(id);
+  if (!p) return;
+  const w = me();
+  const rx = p.reactions || {};
+  openSheet(`${nameOf(p.who)}’s outfit`, `
+    <div class="viewer"><img id="viewer-img" alt="Outfit photo"></div>
+    <div class="reacts">${REACTIONS.map((r) => `<button class="react ${rx[w] === r ? 'on' : ''}" data-act="react" data-id="${id}" data-r="${r}" data-sheet="1">${r}</button>`).join('')}</div>
+    <p class="muted small center">${['a', 'b'].filter((k) => rx[k]).map((k) => `${esc(nameOf(k))} ${rx[k]}`).join(' · ') || 'React to this look'}</p>
+    <div class="stack"><button class="btn link danger" data-act="photo-del" data-id="${id}">Delete photo</button></div>`);
+  photoURL(id).then((u) => { const i = document.getElementById('viewer-img'); if (i && u) i.src = u; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -420,16 +803,18 @@ function openSheet(title, body) {
     <div class="backdrop" data-act="close-sheet"></div>
     <div class="panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <div class="grabber"></div>
-      <header><button class="btn link" data-act="close-sheet">Cancel</button><h3>${esc(title)}</h3><span style="width:56px"></span></header>
+      <header><button class="btn link" data-act="close-sheet">Close</button><h3>${esc(title)}</h3><span style="width:56px"></span></header>
       <div class="panel-body">${body}</div>
     </div>`;
   $sheet.classList.add('open');
   document.body.classList.add('noscroll');
 }
-function closeSheet() { $sheet.classList.remove('open'); $sheet.innerHTML = ''; document.body.classList.remove('noscroll'); }
+function closeSheet() {
+  $sheet.classList.remove('open'); $sheet.innerHTML = ''; document.body.classList.remove('noscroll');
+  if (S.pendingRender) render();
+}
 
-// fields: [{ name, label, type: text|date|number|textarea|emoji, placeholder, hint, rows }]
-function formSheet({ title, fields, values = {}, submit = 'Save', onSubmit, danger }) {
+function formSheet({ title, fields, values = {}, submit = 'Save', onSubmit }) {
   const input = (f) => {
     const v = values[f.name] ?? '';
     if (f.type === 'textarea') return `<textarea class="input" name="${f.name}" rows="${f.rows || 4}" placeholder="${esc(f.placeholder || '')}">${esc(v)}</textarea>`;
@@ -440,152 +825,62 @@ function formSheet({ title, fields, values = {}, submit = 'Save', onSubmit, dang
     <form id="sheet-form" class="stack">
       ${fields.map((f) => `<div class="field"><label class="lbl">${esc(f.label)}</label>${input(f)}${f.hint ? `<p class="hint">${esc(f.hint)}</p>` : ''}</div>`).join('')}
       <button class="btn primary" type="submit">${esc(submit)}</button>
-      ${danger ? `<button class="btn link danger" type="button" id="sheet-danger">${esc(danger.label)}</button>` : ''}
     </form>`);
   const form = document.getElementById('sheet-form');
-  form.onsubmit = async (e) => {
+  form.onsubmit = (e) => {
     e.preventDefault();
     const out = {};
     fields.forEach((f) => { const el = form.elements[f.name]; out[f.name] = el ? String(el.value).trim() : ''; });
-    form.querySelector('button[type=submit]').disabled = true;
-    await onSubmit(out);
     closeSheet();
-  };
-  if (danger) document.getElementById('sheet-danger').onclick = async () => {
-    if (confirm(danger.confirm)) { await danger.run(); closeSheet(); }
+    onSubmit(out);
   };
 }
 
-/* ---------- trip ---------- */
-function tripSheet(trip) {
-  const isNew = !trip;
+function tripSheet() {
   formSheet({
-    title: isNew ? 'New trip' : 'Edit trip',
-    values: trip || { emoji: '🏔️', days: 4 },
+    title: 'New trip',
+    values: { emoji: '🏔️', days: 4 },
     fields: [
       { name: 'name', label: 'Trip name', placeholder: 'Manali & Kasol', required: true },
       { name: 'destination', label: 'Where', placeholder: 'Himachal Pradesh' },
       { name: 'start', label: 'First day', type: 'date' },
-      ...(isNew ? [{ name: 'days', label: 'Number of days', type: 'number' }] : []),
+      { name: 'days', label: 'Number of days', type: 'number' },
       { name: 'emoji', label: 'Icon', type: 'emoji' },
-      { name: 'info', label: 'Trip details', type: 'textarea', rows: 5, placeholder: 'Package, price, hotel list, agent contacts, PNRs…' },
-      ...(isNew ? [{ name: 'itinerary', label: 'Paste itinerary (optional)', type: 'textarea', rows: 6,
-        placeholder: 'Day 01 | Arrival… • … Day 02 | …', hint: 'Paste the day-wise plan from your travel agent. Days, stays, places and warnings are filled in for you.' }] : []),
+      { name: 'itinerary', label: 'Paste itinerary (optional)', type: 'textarea', rows: 6,
+        placeholder: 'Day 01 | Arrival… • … Day 02 | …', hint: 'Paste the day-wise plan from your travel agent. Days, stays, places and warnings are filled in for you.' },
     ],
-    submit: isNew ? 'Create trip' : 'Save',
-    onSubmit: async (v) => {
-      if (!isNew) { await save({ ...trip, name: v.name, destination: v.destination, start: v.start, emoji: v.emoji || trip.emoji, info: v.info }); return; }
+    submit: 'Create trip',
+    onSubmit: (v) => {
       const parsed = v.itinerary ? parseItinerary(v.itinerary) : [];
       const count = Math.max(parsed.length, Math.min(60, Math.max(1, Number(v.days) || 1)));
-      const t = await save({ kind: 'trip', name: v.name, destination: v.destination, start: v.start, emoji: v.emoji || '🧳', info: v.info }, true);
-      for (let i = 0; i < count; i++) {
-        const p = parsed[i] || {};
-        await save(blankDay(t.id, i, {
-          title: p.title || '',
-          stay: p.stay || '',
-          headsup: p.headsup || '',
-          plan: (p.plan || []).map((x) => ({ id: newId(), ...splitTime(x) })),
-          places: (p.places || []).map((name) => ({ id: newId(), name, note: '', done: false })),
-        }), true);
-      }
+      const t = createTrip({ name: v.name, destination: v.destination, start: v.start, emoji: v.emoji || '🧳', info: '' },
+        Array.from({ length: count }, (_, i) => {
+          const p = parsed[i] || {};
+          return { title: p.title || '', stay: p.stay || '', headsup: p.headsup || '', plan: p.plan || [], places: p.places || [] };
+        }));
       if (parsed.length) toast(`Filled in ${parsed.length} days from the itinerary`);
       go(t.id, 0);
     },
-    danger: isNew ? null : {
-      label: 'Delete this trip', confirm: 'Delete this trip and all its days and photos? This can’t be undone.',
-      run: async () => {
-        for (const d of daysOf(trip.id)) { deletePhotos(d); removeRec(d.id); }
-        removeRec(trip.id);
-        go(null);
-      },
-    },
   });
 }
 
-function blankDay(tripId, order, extra = {}) {
-  return { kind: 'day', tripId, order, title: '', stay: '', headsup: '', plan: [], places: [], todos: [], notes: '', look: [], outfits: { a: { photos: [], note: '' }, b: { photos: [], note: '' } }, ...extra };
-}
-function deletePhotos(day) {
-  ['a', 'b'].forEach((w) => (((day.outfits || {})[w] || {}).photos || []).forEach((p) => PH.remove(p.id).catch(() => {})));
-}
-
-async function renumber(tripId) {
-  const ds = daysOf(tripId);
-  for (let i = 0; i < ds.length; i++) if (ds[i].order !== i) await save({ ...ds[i], order: i }, true);
-}
-
-/* ---------- day editors ---------- */
-const dayOf = (id) => S.recs.get(id);
-
-function dayEditSheet(day) {
-  formSheet({
-    title: 'Edit day',
-    values: day,
-    fields: [
-      { name: 'title', label: 'Title', placeholder: 'Solang Valley & Atal Tunnel' },
-      { name: 'stay', label: 'Staying tonight', placeholder: 'Hotel name · room type' },
-      { name: 'headsup', label: 'Heads-up', type: 'textarea', rows: 3, placeholder: 'Roads may close after snowfall…' },
-    ],
-    onSubmit: (v) => save({ ...dayOf(day.id), ...v }),
+// days: [{ title, stay, headsup, notes, plan:[str|{time,text}], places:[str|{name,note}], todos:[str] }]
+function createTrip(info, days) {
+  const q = { quiet: true };
+  const t = create('trip', info, q);
+  days.forEach((d, i) => {
+    const day = create('day', { tripId: t.id, order: i, title: d.title || '', stay: d.stay || '', headsup: d.headsup || '', notes: d.notes || '', look: {}, noteA: '', noteB: '' }, q);
+    const base = { tripId: t.id, dayId: day.id };
+    (d.plan || []).forEach((p, k) => create('plan', { ...base, order: k, ...(typeof p === 'string' ? splitTime(p) : { time: p.time || '', text: p.text || '' }) }, q));
+    (d.places || []).forEach((p, k) => create('place', { ...base, order: k, done: false, ...(typeof p === 'string' ? { name: p, note: '' } : { name: p.name || '', note: p.note || '' }) }, q));
+    (d.todos || []).forEach((x, k) => create('todo', { ...base, order: k, done: false, assignee: '', text: typeof x === 'string' ? x : (x.text || '') }, q));
   });
+  renderNow();
+  return t;
 }
 
-function planSheet(day) {
-  const text = (day.plan || []).map((p) => (p.time ? `${p.time} ${p.text}` : p.text)).join('\n');
-  formSheet({
-    title: 'Plan for the day',
-    values: { plan: text },
-    fields: [{ name: 'plan', label: 'One item per line', type: 'textarea', rows: 10, placeholder: '07:30 Breakfast\n08:30 Leave for Solang Valley\nLunch at a dhaba', hint: 'Start a line with a time (e.g. 08:30) to show it on the timeline.' }],
-    onSubmit: (v) => save({ ...dayOf(day.id), plan: v.plan.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ id: newId(), ...splitTime(l) })) }),
-  });
-}
-
-function placesSheet(day) {
-  const old = day.places || [];
-  const text = old.map((p) => (p.note ? `${p.name} — ${p.note}` : p.name)).join('\n');
-  formSheet({
-    title: 'Places to cover',
-    values: { places: text },
-    fields: [{ name: 'places', label: 'One place per line', type: 'textarea', rows: 10, placeholder: 'Hadimba Devi Temple\nMall Road — try the momos', hint: 'Add a note after a dash ( — ). Each place gets a Map button.' }],
-    onSubmit: (v) => {
-      const places = v.places.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
-        const [name, ...rest] = l.split(/\s+[—–-]\s+/);
-        const prev = old.find((p) => p.name.toLowerCase() === name.trim().toLowerCase());
-        return { id: prev ? prev.id : newId(), name: name.trim(), note: rest.join(' — ').trim(), done: prev ? prev.done : false };
-      });
-      return save({ ...dayOf(day.id), places });
-    },
-  });
-}
-
-function notesSheet(day) {
-  formSheet({
-    title: 'Notes', values: day,
-    fields: [{ name: 'notes', label: 'Notes for this day', type: 'textarea', rows: 10 }],
-    onSubmit: (v) => save({ ...dayOf(day.id), notes: v.notes }),
-  });
-}
-
-function outfitNoteSheet(day, who) {
-  const o = (day.outfits || {})[who] || {};
-  formSheet({
-    title: `${names()[who]}’s outfit`, values: { note: o.note || '' },
-    fields: [{ name: 'note', label: 'What I’m wearing', type: 'textarea', rows: 4, placeholder: 'Beige puffer, white beanie, brown snow boots' }],
-    onSubmit: (v) => {
-      const d = dayOf(day.id);
-      const outfits = { ...(d.outfits || {}) };
-      outfits[who] = { ...(outfits[who] || {}), note: v.note };
-      return save({ ...d, outfits });
-    },
-  });
-}
-
-function photoViewer(day, who, pid) {
-  openSheet(`${names()[who]}’s outfit`, `
-    <div class="viewer"><img id="viewer-img" alt="Outfit photo"></div>
-    <div class="stack"><button class="btn link danger" data-act="photo-del" data-day="${day.id}" data-who="${who}" data-pid="${pid}">Delete photo</button></div>`);
-  photoURL(pid).then((u) => { const i = document.getElementById('viewer-img'); if (i && u) i.src = u; });
-}
+function childIds(dayId) { return [...S.recs.values()].filter((r) => r.dayId === dayId).map((r) => r.id); }
+function photoIdsIn(ids) { return ids.filter((id) => (S.recs.get(id) || {}).kind === 'photo'); }
 
 /* ---------- private import link (#import=…) ---------- */
 function readImportFromHash() {
@@ -593,106 +888,111 @@ function readImportFromHash() {
   if (!m) return false;
   try {
     const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = new TextDecoder().decode(b64ToBytes(b64 + '==='.slice((b64.length + 3) % 4)));
-    S.pendingImport = JSON.parse(json);
+    S.pendingImport = JSON.parse(new TextDecoder().decode(b64ToBytes(b64 + '==='.slice((b64.length + 3) % 4))));
   } catch { toast('That import link is broken'); }
-  history.replaceState(null, '', location.pathname + '#/');
+  history.replaceState(null, '', location.pathname + location.search + '#/');
   if (S.pendingImport && S.loaded) { const p = S.pendingImport; S.pendingImport = null; importSheet(p); }
   return true;
 }
-
 function importSheet(data) {
   if (!data || !data.trip || !Array.isArray(data.days)) return toast('That import link is broken');
   const exists = trips().find((t) => t.name === data.trip.name && t.start === data.trip.start);
+  S.importData = data;
   openSheet('Add trip', `
     <div class="stack">
       <p class="big-emoji">${esc(data.trip.emoji || '🧳')}</p>
       <p><b>${esc(data.trip.name)}</b><br><span class="muted">${esc(data.trip.destination || '')}${data.trip.start ? ` · from ${fmtShort(data.trip.start)}` : ''} · ${data.days.length} days</span></p>
-      ${exists ? '<p class="warn">You already have a trip with this name and date. Adding it again will create a copy.</p>' : ''}
+      ${exists ? '<p class="warn">You already have this trip. Adding it again will create a copy.</p>' : ''}
       <button class="btn primary" data-act="import-go">Add to our trips</button>
     </div>`);
-  S.importData = data;
-}
-
-async function runImport() {
-  const data = S.importData; S.importData = null;
-  const t = await save({ kind: 'trip', name: data.trip.name, destination: data.trip.destination || '', start: data.trip.start || '', emoji: data.trip.emoji || '🧳', info: data.trip.info || '' }, true);
-  for (let i = 0; i < data.days.length; i++) {
-    const d = data.days[i];
-    await save(blankDay(t.id, i, {
-      title: d.title || '', stay: d.stay || '', headsup: d.headsup || '', notes: d.notes || '',
-      plan: (d.plan || []).map((p) => ({ id: newId(), ...(typeof p === 'string' ? splitTime(p) : p) })),
-      places: (d.places || []).map((p) => ({ id: newId(), done: false, note: '', ...(typeof p === 'string' ? { name: p } : p) })),
-      todos: (d.todos || []).map((x) => ({ id: newId(), done: false, ...(typeof x === 'string' ? { text: x } : x) })),
-    }), true);
-  }
-  closeSheet();
-  toast('Trip added');
-  go(t.id, 0);
 }
 
 /* ------------------------------------------------------------------ */
 /* Actions                                                             */
 /* ------------------------------------------------------------------ */
-function toggleIn(day, listName, id) {
-  const d = dayOf(day);
-  if (!d) return;
-  save({ ...d, [listName]: (d[listName] || []).map((x) => (x.id === id ? { ...x, done: !x.done } : x)) });
-}
-
 const ACT = {
   reload: () => location.reload(),
+  'close-sheet': () => closeSheet(),
+  'ask-who': () => askWho(),
+  'set-me': (d) => { setMe(d.who); closeSheet(); renderNow(); pingPresence(true); toast(`Hi ${nameOf(d.who)} 👋`); },
   'names-edit': () => formSheet({
     title: 'Our names', values: names(),
     fields: [{ name: 'a', label: 'Name 1', required: true }, { name: 'b', label: 'Name 2', required: true }],
-    onSubmit: (v) => save({ id: NAMES_ID, kind: 'names', a: v.a, b: v.b }),
+    onSubmit: (v) => { patch('names', { kind: 'names', a: v.a, b: v.b }); if (!me()) askWho(); },
   }),
-  'close-sheet': () => closeSheet(),
-  'trip-new': () => tripSheet(null),
-  'trip-edit': (d) => tripSheet(S.recs.get(d.trip)),
-  'day-add': async (d) => {
+  'trip-new': () => tripSheet(),
+  'trip-del': (d) => {
+    const t = S.recs.get(d.id);
+    if (!t || !confirm(`Delete “${t.name || 'this trip'}” with all its days, photos and chat?`)) return;
+    const ids = daysOf(t.id).flatMap((x) => [...childIds(x.id), x.id]);
+    const photos = photoIdsIn(ids);
+    go(null);
+    removeMany([...ids, t.id], 'Trip', () => photos.forEach((id) => PH.remove(id).catch(() => {})));
+  },
+  emoji: (d) => openSheet('Trip icon', `<div class="emojis big">${EMOJIS.map((e) => `<button data-act="emoji-set" data-id="${d.id}" data-e="${e}">${e}</button>`).join('')}</div>`),
+  'emoji-set': (d) => { closeSheet(); patch(d.id, { emoji: d.e }); },
+  'day-add': (d) => {
     const ds = daysOf(d.trip);
     const after = Number(d.after);
-    const created = await save(blankDay(d.trip, after - 0.5), true);
-    await renumber(d.trip);
-    const idx = daysOf(d.trip).findIndex((x) => x.id === created.id);
+    const prev = ds[after - 1];
+    const order = prev ? orderAfter(ds, prev) : ds.length ? (ds[0].order ?? 0) - 1 : 0;
+    const day = create('day', { tripId: d.trip, order, title: '', stay: '', headsup: '', notes: '', look: {}, noteA: '', noteB: '' }, { quiet: true });
+    const idx = daysOf(d.trip).findIndex((x) => x.id === day.id);
     go(d.trip, idx + 1);
-    if (ds.length >= 0) dayEditSheet(S.recs.get(created.id));
+    requestAnimationFrame(() => focusLater(day.id, 'title'));
   },
-  'day-del': async (d) => {
-    const day = dayOf(d.day);
-    if (!day || !confirm('Delete this day with its plan, to-dos and outfit photos?')) return;
-    const { tripId } = day;
+  'day-del': (d) => {
+    const day = S.recs.get(d.day);
+    if (!day || !confirm('Delete this day with its plan, places, to-dos, photos and chat?')) return;
     const { page } = route();
-    deletePhotos(day);
-    removeRec(day.id);
-    await renumber(tripId);
-    go(tripId, Math.max(0, page - 1));
+    const ids = [...childIds(day.id), day.id];
+    const photos = photoIdsIn(ids);
+    go(day.tripId, Math.max(0, page - 1));
+    removeMany(ids, 'Day', () => photos.forEach((id) => PH.remove(id).catch(() => {})));
   },
-  'day-edit': (d) => dayEditSheet(dayOf(d.day)),
-  'plan-edit': (d) => planSheet(dayOf(d.day)),
-  'places-edit': (d) => placesSheet(dayOf(d.day)),
-  'notes-edit': (d) => notesSheet(dayOf(d.day)),
-  'place-toggle': (d) => toggleIn(d.day, 'places', d.id),
-  'todo-toggle': (d) => toggleIn(d.day, 'todos', d.id),
-  'todo-del': (d) => { const x = dayOf(d.day); if (x) save({ ...x, todos: (x.todos || []).filter((t) => t.id !== d.id) }); },
-  look: (d) => {
-    const x = dayOf(d.day); if (!x) return;
-    const look = x.look || [];
-    save({ ...x, look: look.includes(d.look) ? look.filter((l) => l !== d.look) : [...look, d.look] });
+  'show-heads': (d) => { S.showHeadsup.add(d.day); focusLater(d.day, 'headsup'); },
+  'add-item': (d) => { const r = newItem(d.kind, d.day); focusLater(r.id, d.kind === 'place' ? 'name' : 'text'); },
+  'item-del': (d) => {
+    const r = S.recs.get(d.id);
+    if (!r) return;
+    removeMany([r.id], { plan: 'Plan item', place: 'Place', todo: 'To-do', comment: 'Message' }[r.kind] || 'Item');
   },
-  'outfit-note': (d) => outfitNoteSheet(dayOf(d.day), d.who),
-  'photo-view': (d) => photoViewer(dayOf(d.day), d.who, d.pid),
-  'photo-del': async (d) => {
-    if (!confirm('Delete this photo?')) return;
-    const x = dayOf(d.day);
-    const outfits = { ...(x.outfits || {}) };
-    outfits[d.who] = { ...(outfits[d.who] || {}), photos: ((outfits[d.who] || {}).photos || []).filter((p) => p.id !== d.pid) };
+  undo: () => {
+    const items = S.undo; S.undo = null;
+    $toast.classList.remove('show');
+    (items || []).forEach((r) => { const { id, ...rest } = r; S.recs.set(id, r); D.patch(id, rest).catch(syncError); });
+    renderNow();
+    toast('Restored');
+  },
+  toggle: (d) => { const r = S.recs.get(d.id); if (r) patch(r.id, { done: !r.done }); },
+  assign: (d) => {
+    const r = S.recs.get(d.id); if (!r) return;
+    const nextA = { '': 'a', a: 'b', b: '' }[r.assignee || ''];
+    patch(r.id, { assignee: nextA });
+    toast(nextA ? `Assigned to ${nameOf(nextA)}` : 'Unassigned');
+  },
+  look: (d) => { const x = S.recs.get(d.day); if (x) patch(x.id, { look: { [d.look]: !(x.look || {})[d.look] } }); },
+  react: (d) => {
+    const w = me();
+    if (!w) return askWho();
+    const p = S.recs.get(d.id); if (!p) return;
+    const cur = (p.reactions || {})[w];
+    patch(p.id, { reactions: { [w]: cur === d.r ? '' : d.r } });
+    if (d.sheet) photoViewer(d.id);
+  },
+  'photo-view': (d) => photoViewer(d.id),
+  'photo-del': (d) => {
     closeSheet();
-    await save({ ...x, outfits });
-    PH.remove(d.pid).catch(() => {});
+    removeMany([d.id], 'Photo', () => PH.remove(d.id).catch(() => {}));
   },
-  'import-go': () => runImport(),
+  'import-go': () => {
+    const data = S.importData; S.importData = null;
+    closeSheet();
+    const t = createTrip({ name: data.trip.name || 'Trip', destination: data.trip.destination || '', start: data.trip.start || '', emoji: data.trip.emoji || '🧳', info: data.trip.info || '' }, data.days);
+    toast('Trip added');
+    go(t.id, 0);
+    if (!me()) setTimeout(askWho, 400);
+  },
 };
 
 document.addEventListener('click', (e) => {
@@ -704,30 +1004,28 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('submit', (e) => {
   const f = e.target;
-  if (!f.classList.contains('todo-add')) return;
+  if (!f.classList.contains('chat-add')) return;
   e.preventDefault();
   const text = f.text.value.trim();
-  const d = dayOf(f.dataset.day);
-  if (!text || !d) return;
-  save({ ...d, todos: [...(d.todos || []), { id: newId(), text, done: false }] }).then(() => {
-    const inp = document.querySelector(`.todo-add[data-day="${d.id}"] input`);
-    if (inp) inp.focus();
-  });
+  const day = S.recs.get(f.dataset.day);
+  if (!text || !day) return;
+  const w = me();
+  if (!w) return askWho();
+  f.text.value = '';
+  create('comment', { tripId: day.tripId, dayId: day.id, who: w, text, order: Date.now() }, { quiet: true });
+  f.text.blur();
+  renderNow();
+  requestAnimationFrame(() => { const inp = document.querySelector('.chat-add input'); if (inp) inp.focus(); });
 });
 
-document.addEventListener('change', (e) => {
-  const el = e.target;
-  if (el.dataset && el.dataset.upload) uploadPhotos(el.dataset.day, el.dataset.who, [...el.files]);
-});
-
-// Swipe left/right between days
+// Swipe left/right between days (not while editing or dragging)
 let touch = null;
 document.addEventListener('touchstart', (e) => {
   if ($sheet.classList.contains('open') || e.touches.length !== 1) { touch = null; return; }
-  touch = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), inChips: !!e.target.closest('.chips, .pgrid, input, textarea') };
+  touch = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), skip: !!e.target.closest('.chips, .pgrid, input, textarea, [data-drag]') };
 }, { passive: true });
 document.addEventListener('touchend', (e) => {
-  if (!touch || touch.inChips) return;
+  if (!touch || touch.skip || S.dragging || isEditing()) { touch = null; return; }
   const dx = e.changedTouches[0].clientX - touch.x, dy = e.changedTouches[0].clientY - touch.y;
   const quick = Date.now() - touch.t < 600;
   touch = null;

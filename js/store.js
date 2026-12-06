@@ -32,17 +32,35 @@ export class LocalStore {
   async remove(id) { const all = this._all(); delete all[id]; this._save(all); }
   async signOut() {}
   async getItem(id) { return this._all()[id] || null; }
-  // Extra encrypted collections (used by the trip planner)
+  // Extra collections (trip planner). One localStorage key per record, like one Firestore doc per record.
   col(name) {
-    const key = `tf_col_${name}`;
-    const read = () => { try { return JSON.parse(localStorage.getItem(key) || '{}'); } catch { return {}; } };
-    let listener = null;
-    const write = (all) => { localStorage.setItem(key, JSON.stringify(all)); if (listener) listener(Object.values(all)); };
+    const prefix = `tf_col_${name}:`;
+    const read = () => {
+      const out = {};
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(prefix)) { try { out[k.slice(prefix.length)] = JSON.parse(localStorage.getItem(k)); } catch { /* skip */ } }
+      }
+      return out;
+    };
+    const listeners = new Set();
+    const emit = () => { const list = Object.values(read()); listeners.forEach((cb) => cb(list)); };
+    const merge = (a, b) => {
+      const out = { ...(a || {}) };
+      for (const [k, v] of Object.entries(b)) {
+        if (v === undefined) continue;
+        out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? merge(out[k], v) : v;
+      }
+      return out;
+    };
+    window.addEventListener('storage', (e) => { if (e.key && e.key.startsWith(prefix)) emit(); });
+    const get1 = (id) => { try { return JSON.parse(localStorage.getItem(prefix + id) || 'null'); } catch { return null; } };
     return {
-      subscribe: (cb) => { listener = cb; cb(Object.values(read())); return () => { listener = null; }; },
-      get: async (id) => read()[id] || null,
-      put: async (rec) => { const all = read(); all[rec.id] = rec; write(all); },
-      remove: async (id) => { const all = read(); delete all[id]; write(all); },
+      subscribe: (cb) => { listeners.add(cb); cb(Object.values(read())); return () => listeners.delete(cb); },
+      get: async (id) => get1(id),
+      put: async (rec) => { localStorage.setItem(prefix + rec.id, JSON.stringify(rec)); emit(); },
+      patch: async (id, fields) => { localStorage.setItem(prefix + id, JSON.stringify(merge(get1(id), { ...fields, id }))); emit(); },
+      remove: async (id) => { localStorage.removeItem(prefix + id); emit(); },
     };
   }
 }
@@ -67,9 +85,10 @@ export class FirebaseStore {
     try {
       this.db = fsM.initializeFirestore(app, {
         localCache: fsM.persistentLocalCache({ tabManager: fsM.persistentMultipleTabManager() }),
+        ignoreUndefinedProperties: true,
       });
     } catch {
-      this.db = fsM.getFirestore(app);
+      this.db = fsM.initializeFirestore(app, { ignoreUndefinedProperties: true });
     }
   }
   onAuth(cb) { return this.a.onAuthStateChanged(this.auth, (u) => cb(u ? { uid: u.uid, email: u.email } : null)); }
@@ -116,6 +135,8 @@ export class FirebaseStore {
         (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))), (e) => onError && onError(e)),
       get: async (id) => { const s = await f.getDoc(f.doc(db, name, id)); return s.exists() ? { id, ...s.data() } : null; },
       put: async ({ id, ...data }) => f.setDoc(f.doc(db, name, id), data),
+      // Field-level merge: two people editing different fields never overwrite each other
+      patch: async (id, fields) => f.setDoc(f.doc(db, name, id), fields, { merge: true }),
       remove: async (id) => f.deleteDoc(f.doc(db, name, id)),
     };
   }
