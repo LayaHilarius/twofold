@@ -366,6 +366,13 @@ function monthExpenses(m) { return list('expense').filter((e) => monthOf(e.date)
 function sum(arr, f) { return arr.reduce((t, x) => t + f(x), 0); }
 function goalSaved(g) { return sum(g.contributions || [], (c) => num(c.amount)); }
 function tripSpent(t) { return sum(list('expense').filter((e) => e.tripId === t.id), (e) => num(e.amount)); }
+function tripMoney(t) {
+  const spent = tripSpent(t);
+  const planned = sum(t.planned || [], (p) => num(p.amount));
+  const saved = sum(t.savings || [], (x) => num(x.amount));
+  const total = spent + planned;
+  return { spent, planned, saved, total, budget: num(t.budget), toSave: Math.max(0, total - saved) };
+}
 function sortByDateDesc(a, b) { return (b.date || '').localeCompare(a.date || '') || (b.updatedAt || 0) - (a.updatedAt || 0); }
 
 function balanceCard() {
@@ -593,7 +600,8 @@ function viewTrips() {
   const upcoming = trips.filter((t) => t.status !== 'done').sort((a, b) => (a.start || '9').localeCompare(b.start || '9'));
   const past = trips.filter((t) => t.status === 'done').sort((a, b) => (b.start || '').localeCompare(a.start || ''));
   const card = (t) => {
-    const spent = tripSpent(t), budget = num(t.budget);
+    const m = tripMoney(t);
+    const spent = m.spent, budget = m.budget;
     return `<button class="card trip" data-act="open-trip" data-id="${t.id}">
       <span class="trip-head"><span><span class="title">${esc(t.name)}</span>
         <span class="sub">${esc(t.destination || '')}${t.start ? ` · ${fmtDate(t.start)}${t.end ? ` – ${fmtDate(t.end)}` : ''}` : ''}</span></span>
@@ -601,6 +609,7 @@ function viewTrips() {
       ${t.start && t.status !== 'done' ? `<span class="countdown">${countdown(t)}</span>` : ''}
       ${budget ? `<span class="bar ${spent > budget ? 'over' : ''}"><span style="width:${Math.min(100, (spent / budget) * 100)}%"></span></span>
         <span class="sub">${money(spent)} of ${money(budget)} budget</span>` : ''}
+      ${m.saved || m.planned ? `<span class="sub">Saved ${money(m.saved)}${m.planned ? ` · ${money(m.planned)} still to spend` : ''}</span>` : ''}
     </button>`;
   };
   return `
@@ -608,6 +617,112 @@ function viewTrips() {
     ${upcoming.length ? upcoming.map(card).join('') : empty('No trips planned', 'Tap + to start planning one.')}
     ${past.length ? `<h2 class="sec">Past trips</h2>${past.map(card).join('')}` : ''}
     ${fab()}`;
+}
+
+function tripMoneyCard(t) {
+  const m = tripMoney(t);
+  const pctOf = (v) => (m.total ? (v / Math.max(m.total, m.budget || 0)) * 100 : 0);
+  const funded = m.total > 0 && m.saved >= m.total;
+  return `
+    <section class="card">
+      <p class="eyebrow">Trip cost</p>
+      <p class="huge">${money(m.total)}${m.budget ? `<span class="muted small"> of ${money(m.budget)} budget</span>` : ''}</p>
+      ${m.total || m.budget ? `<span class="stack-bar trip-bar">
+        <span style="width:${pctOf(m.spent)}%;background:var(--accent)"></span>
+        <span style="width:${pctOf(m.planned)}%;background:color-mix(in srgb, var(--accent) 35%, transparent)"></span>
+      </span>` : ''}
+      <div class="money3">
+        <div><span class="lbl"><i style="background:var(--accent)"></i>Spent</span><b>${money(m.spent)}</b></div>
+        <div><span class="lbl"><i style="background:color-mix(in srgb, var(--accent) 35%, transparent)"></i>To be spent</span><b>${money(m.planned)}</b></div>
+        <div><span class="lbl"><i style="background:var(--pos)"></i>Saved</span><b>${money(m.saved)}</b></div>
+      </div>
+      <p class="small ${funded ? 'pos' : 'muted'} money-note">${
+        m.total === 0 ? 'Add what you’ve spent and what’s still to come.'
+        : funded ? `✓ Savings cover the whole trip${m.saved > m.total ? ` (${money(m.saved - m.total)} extra)` : ''}`
+        : `${money(m.toSave)} more to save to cover the trip`}${
+        m.budget && m.total > m.budget ? ` · <span class="neg">${money(m.total - m.budget)} over budget</span>` : m.budget ? ` · ${money(m.budget - m.total)} under budget` : ''}</p>
+    </section>`;
+}
+
+function tripMoneySections(t, exp) {
+  const n = settings().names;
+  const planned = [...(t.planned || [])].sort((a, b) => (a.date || '9').localeCompare(b.date || '9'));
+  const savings = [...(t.savings || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const byA = sum(savings.filter((x) => x.by === 'a'), (x) => num(x.amount));
+  const byB = sum(savings.filter((x) => x.by === 'b'), (x) => num(x.amount));
+  return `
+    <h2 class="sec">Already spent <span class="sec-amt">${money(sum(exp, (e) => num(e.amount)))}</span></h2>
+    ${exp.length ? `<section class="card list">${exp.map(expenseRow).join('')}</section>` : empty('Nothing spent yet', 'Bookings, advances, shopping for the trip…')}
+    <button class="btn wide" data-act="add-trip-expense" data-id="${t.id}">+ Add expense</button>
+
+    <h2 class="sec">Savings <span class="sec-amt">${money(byA + byB)}</span></h2>
+    ${savings.length ? `
+      <section class="card list">
+        <div class="row split-row">${dot('a')}<span class="grow small">${esc(n.a)}</span><b>${money(byA)}</b></div>
+        <div class="row split-row">${dot('b')}<span class="grow small">${esc(n.b)}</span><b>${money(byB)}</b></div>
+        ${savings.map((x) => `
+          <button class="row" data-act="saving-edit" data-id="${t.id}" data-pid="${x.id}">
+            <span class="emoji">🐷</span>
+            <span class="grow"><span class="title">${esc(x.note || 'Put aside')}</span>
+              <span class="sub">${dot(x.by)}${esc(nm(x.by))} · ${fmtDate(x.date)}</span></span>
+            <span class="amt pos">+${money(num(x.amount))}</span>
+          </button>`).join('')}
+      </section>` : empty('No savings yet', 'Log money each of you puts aside for this trip.')}
+    <button class="btn wide" data-act="saving-add" data-id="${t.id}">+ Add savings</button>
+
+    <h2 class="sec">To be spent <span class="sec-amt">${money(sum(planned, (p) => num(p.amount)))}</span></h2>
+    ${planned.length ? `<section class="card list">${planned.map((p) => `
+      <div class="row">
+        <button class="grow plain row-btn" data-act="planned-edit" data-id="${t.id}" data-pid="${p.id}">
+          <span class="title">${catOf(p.category)[2]} ${esc(p.title)}</span>
+          <span class="sub">${p.date ? `due ${fmtDate(p.date)}` : 'no date yet'}${p.note ? ` · ${esc(p.note)}` : ''}</span>
+        </button>
+        <span class="amt">${money(num(p.amount))}</span>
+        <button class="btn small paid" data-act="planned-paid" data-id="${t.id}" data-pid="${p.id}">Paid</button>
+      </div>`).join('')}</section>` : empty('Nothing planned yet', 'Hotel balance, cab, activities, food estimate…')}
+    <button class="btn wide" data-act="planned-add" data-id="${t.id}">+ Add cost to come</button>
+    <p class="hint">Tap <b>Paid</b> when you pay for something. It moves to Already spent as a shared expense.</p>`;
+}
+
+function plannedForm(t, p = {}) {
+  formSheet({
+    title: p.id ? 'Edit cost' : 'Cost to come',
+    values: p,
+    fields: [
+      { name: 'amount', label: 'Estimated amount', type: 'money', required: true },
+      { name: 'title', label: 'What for', placeholder: 'Hotel balance', required: true },
+      { name: 'category', label: 'Category', type: 'select', options: CATS.map((c) => [c[0], `${c[2]}  ${c[1]}`]), default: 'travel' },
+      { name: 'date', label: 'When', type: 'date' },
+      { name: 'note', label: 'Note', placeholder: 'Pay at check-in' },
+    ],
+    onSubmit: (v) => {
+      const cur = S.recs.get(t.id) || t;
+      const list_ = cur.planned || [];
+      const planned = p.id ? list_.map((x) => (x.id === p.id ? { ...x, ...v } : x)) : [...list_, { id: newId(), ...v }];
+      return save({ ...cur, planned });
+    },
+    onDelete: p.id ? () => { const cur = S.recs.get(t.id) || t; return save({ ...cur, planned: (cur.planned || []).filter((x) => x.id !== p.id) }); } : null,
+  });
+}
+
+function savingForm(t, x = {}) {
+  formSheet({
+    title: x.id ? 'Edit savings' : 'Add savings',
+    values: x,
+    fields: [
+      { name: 'amount', label: 'Amount put aside', type: 'money', required: true },
+      { name: 'by', label: 'Saved by', type: 'seg', options: who2(), default: 'a' },
+      { name: 'date', label: 'Date', type: 'date', default: today() },
+      { name: 'note', label: 'Note', placeholder: 'Monthly transfer' },
+    ],
+    onSubmit: (v) => {
+      const cur = S.recs.get(t.id) || t;
+      const list_ = cur.savings || [];
+      const savings = x.id ? list_.map((y) => (y.id === x.id ? { ...y, ...v } : y)) : [...list_, { id: newId(), ...v }];
+      return save({ ...cur, savings });
+    },
+    onDelete: x.id ? () => { const cur = S.recs.get(t.id) || t; return save({ ...cur, savings: (cur.savings || []).filter((y) => y.id !== x.id) }); } : null,
+  });
 }
 
 function viewTrip(t) {
@@ -624,12 +739,7 @@ function viewTrip(t) {
     <p class="muted">${esc(t.destination || '')}${t.start ? ` · ${fmtDate(t.start, true)}${t.end ? ` – ${fmtDate(t.end, true)}` : ''}` : ''}</p>
     ${t.start && t.status !== 'done' ? `<p class="countdown">${countdown(t)}</p>` : ''}
 
-    <section class="card">
-      <p class="eyebrow">Trip budget</p>
-      <p class="huge">${money(spent)}<span class="muted small"> ${budget ? `of ${money(budget)}` : 'spent'}</span></p>
-      ${budget ? `<span class="bar ${spent > budget ? 'over' : ''}"><span style="width:${Math.min(100, (spent / budget) * 100)}%"></span></span>
-        <p class="small ${spent > budget ? 'neg' : 'muted'}">${spent > budget ? `${money(spent - budget)} over budget` : `${money(budget - spent)} left`}</p>` : ''}
-    </section>
+    ${tripMoneyCard(t)}
 
     <h2 class="sec">Plan</h2>
     <section class="card list">
@@ -646,9 +756,7 @@ function viewTrip(t) {
       </form>
     </section>
 
-    <h2 class="sec">Trip expenses</h2>
-    ${exp.length ? `<section class="card list">${exp.map(expenseRow).join('')}</section>` : empty('No trip expenses yet', 'Add bookings, food, fuel…')}
-    <button class="btn wide" data-act="add-trip-expense" data-id="${t.id}">+ Add trip expense</button>
+    ${tripMoneySections(t, exp)}
 
     ${t.notes ? `<h2 class="sec">Notes</h2><section class="card"><p class="notes">${esc(t.notes)}</p></section>` : ''}`;
 }
@@ -784,7 +892,7 @@ function formSheet({ title, fields, values = {}, submit = 'Save', onSubmit, onDe
 const who2 = () => { const n = settings().names; return [['a', n.a], ['b', n.b]]; };
 const who3 = () => [...who2(), ['joint', 'Joint']];
 
-function expenseForm(e = {}, preset = {}) {
+function expenseForm(e = {}, preset = {}, after = null) {
   const n = settings().names;
   const trips = list('trip').sort((a, b) => (b.start || '').localeCompare(a.start || ''));
   formSheet({
@@ -801,7 +909,7 @@ function expenseForm(e = {}, preset = {}) {
       { name: 'tripId', label: 'Trip', type: 'select', options: [['', 'Not part of a trip'], ...trips.map((t) => [t.id, t.name])] },
       { name: 'note', label: 'Note', type: 'textarea' },
     ],
-    onSubmit: (v) => save({ ...e, ...v, kind: 'expense' }),
+    onSubmit: async (v) => { await save({ ...e, ...v, kind: 'expense' }); if (after) await after(); },
     onDelete: e.id ? () => remove(e.id) : null,
   });
 }
@@ -1186,6 +1294,16 @@ const ACT = {
     save({ ...t, plan: (t.plan || []).filter((p) => p.id !== d.pid) });
   },
   export: () => exportBackup(),
+  'planned-add': (d) => { const t = S.recs.get(d.id); if (t) plannedForm(t); },
+  'planned-edit': (d) => { const t = S.recs.get(d.id); const p = t && (t.planned || []).find((x) => x.id === d.pid); if (p) plannedForm(t, p); },
+  'planned-paid': (d) => {
+    const t = S.recs.get(d.id); const p = t && (t.planned || []).find((x) => x.id === d.pid);
+    if (!p) return;
+    expenseForm({}, { title: p.title, amount: p.amount, category: p.category || 'travel', date: today(), tripId: t.id, note: p.note || '' },
+      () => { const cur = S.recs.get(t.id); if (cur) return save({ ...cur, planned: (cur.planned || []).filter((x) => x.id !== p.id) }); });
+  },
+  'saving-add': (d) => { const t = S.recs.get(d.id); if (t) savingForm(t); },
+  'saving-edit': (d) => { const t = S.recs.get(d.id); const x = t && (t.savings || []).find((y) => y.id === d.pid); if (x) savingForm(t, x); },
   'import-shots': () => importSheet(),
   'import-save': () => saveImport(),
   'face-on': () => faceSetupSheet('pass'),

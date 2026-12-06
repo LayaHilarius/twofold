@@ -252,3 +252,17 @@ h4.sec { margin: 22px 0 10px; }
 .upd { color: var(--accent); font-weight: 500; }
 .warn-text { color: var(--warn); }
 .top .btn.small { display: inline-flex; gap: 6px; }
+
+/* Trip money */
+.trip-bar { margin-top: 14px; background: var(--soft); }
+.money3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.money3 > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.money3 .lbl { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.money3 .lbl i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.money3 b { font: 700 16px var(--round); font-variant-numeric: tabular-nums; }
+.money-note { margin-top: 12px; }
+.sec { display: flex; justify-content: space-between; align-items: baseline; }
+.sec-amt { font: 600 14px var(--round); color: var(--muted); }
+.split-row { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+.row-btn { display: flex; flex-direction: column; min-width: 0; }
+.btn.paid { background: color-mix(in srgb, var(--pos) 14%, transparent); color: var(--pos); flex: none; }
