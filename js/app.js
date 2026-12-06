@@ -365,6 +365,43 @@ function balance() {
 function monthExpenses(m) { return list('expense').filter((e) => monthOf(e.date) === m); }
 function sum(arr, f) { return arr.reduce((t, x) => t + f(x), 0); }
 function goalSaved(g) { return sum(g.contributions || [], (c) => num(c.amount)); }
+function emiOf(principal, rate, years) {
+  const n = Math.round(num(years) * 12);
+  if (!(principal > 0) || !(n > 0)) return 0;
+  const r = num(rate) / 1200;
+  if (!r) return principal / n;
+  const f = Math.pow(1 + r, n);
+  return (principal * r * f) / (f - 1);
+}
+// Full money plan for a goal: costs, loans, other money → what you must save yourselves.
+function goalPlan(g) {
+  const base = num(g.target);
+  const items = g.funding || [];
+  const amt = (it) => (it.mode === 'pct' ? (base * num(it.pct)) / 100 : num(it.amount));
+  const extras = items.filter((i) => i.type === 'cost');
+  const loans = items.filter((i) => i.type === 'loan');
+  const others = items.filter((i) => i.type === 'other');
+  const extraTotal = sum(extras, amt);
+  const total = base + extraTotal;
+  const loanTotal = sum(loans, amt);
+  const otherTotal = sum(others, amt);
+  const own = Math.max(0, total - loanTotal - otherTotal);
+  const saved = goalSaved(g);
+  const remaining = Math.max(0, own - saved);
+  const loanCalc = loans.map((l) => {
+    const P = amt(l), emi = emiOf(P, l.rate, l.years);
+    return { ...l, principal: P, emi, interest: Math.max(0, emi * Math.round(num(l.years) * 12) - P) };
+  });
+  const emi = sum(loanCalc, (l) => l.emi);
+  const interest = sum(loanCalc, (l) => l.interest);
+  const days = g.deadline ? daysUntil(g.deadline) : null;
+  const months = days != null && days > 0 ? Math.max(1, Math.ceil(days / 30.44)) : null;
+  return {
+    base, amt, extras, loans: loanCalc, others, extraTotal, total, loanTotal, otherTotal, own, saved, remaining,
+    emi, interest, months, monthly: months ? remaining / months : 0, overFunded: loanTotal + otherTotal > total,
+    hasPlan: items.length > 0, income: num(g.income),
+  };
+}
 function tripSpent(t) { return sum(list('expense').filter((e) => e.tripId === t.id), (e) => num(e.amount)); }
 function tripMoney(t) {
   const spent = tripSpent(t);
@@ -765,14 +802,20 @@ function viewTrip(t) {
 /* Plans (goals + milestones)                                          */
 /* ------------------------------------------------------------------ */
 function goalBar(g) {
-  const saved = goalSaved(g), target = num(g.target);
-  const p = target ? Math.min(100, (saved / target) * 100) : 0;
-  return `<div class="goalbar" data-act="contrib" data-id="${g.id}">
+  const gp = goalPlan(g);
+  const saved = gp.saved, target = gp.own;
+  const p = target ? Math.min(100, (saved / target) * 100) : saved > 0 ? 100 : 0;
+  return `<div class="goalbar" data-act="open-goal" data-id="${g.id}">
     <span class="bar-label"><span>${g.icon || '⭐'} ${esc(g.title)}</span><span>${p.toFixed(0)}%</span></span>
     <span class="bar"><span style="width:${Math.max(2, p)}%"></span></span></div>`;
 }
 
 function viewPlans() {
+  if (S.goalId) {
+    const g = S.recs.get(S.goalId);
+    if (g) return viewGoal(g);
+    S.goalId = null;
+  }
   const goals = list('goal');
   const money_ = goals.filter((g) => g.goalType !== 'milestone').sort((a, b) => (a.deadline || '9').localeCompare(b.deadline || '9'));
   const miles = goals.filter((g) => g.goalType === 'milestone').sort((a, b) => (a.done - b.done) || (a.deadline || '9').localeCompare(b.deadline || '9'));
@@ -780,18 +823,17 @@ function viewPlans() {
     <header class="top"><h1>Our plans</h1></header>
     <h2 class="sec">Savings goals</h2>
     ${money_.length ? money_.map((g) => {
-      const saved = goalSaved(g), target = num(g.target);
-      const p = target ? Math.min(100, (saved / target) * 100) : 0;
+      const gp = goalPlan(g);
+      const p = gp.own ? Math.min(100, (gp.saved / gp.own) * 100) : 0;
       let pace = '';
-      if (g.deadline && target > saved) {
-        const months = Math.max(1, Math.ceil(daysUntil(g.deadline) / 30.44));
-        pace = daysUntil(g.deadline) < 0 ? 'Deadline passed' : `Save ${money((target - saved) / months)}/month to make it by ${fmtDate(g.deadline, true)}`;
-      } else if (target && saved >= target) pace = 'Goal reached 🎉';
+      if (gp.own && gp.remaining <= 0) pace = 'Goal reached 🎉';
+      else if (g.deadline && daysUntil(g.deadline) < 0) pace = 'Target date passed';
+      else if (gp.months && gp.remaining) pace = `Save ${money(gp.monthly)}/month to make it by ${fmtDate(g.deadline, true)}`;
       return `<section class="card goal">
-        <div class="trip-head" data-act="edit" data-id="${g.id}">
+        <div class="trip-head" data-act="open-goal" data-id="${g.id}">
           <span class="goal-icon">${g.icon || '⭐'}</span>
-          <span class="grow"><span class="title">${esc(g.title)}</span><span class="sub">${dot(g.owner || 'joint')}${esc(nm(g.owner || 'joint'))}</span></span>
-          <span class="amt">${money(saved)}<span class="small muted">of ${money(target)}</span></span>
+          <span class="grow"><span class="title">${esc(g.title)}</span><span class="sub">${dot(g.owner || 'joint')}${esc(nm(g.owner || 'joint'))}${gp.loanTotal ? ` · loan ${money(gp.loanTotal, true)}` : ''}</span></span>
+          <span class="amt">${money(gp.saved)}<span class="small muted">of ${money(gp.own)}${gp.hasPlan ? ' to save' : ''}</span></span>
         </div>
         <span class="bar"><span style="width:${Math.max(2, p)}%"></span></span>
         <div class="goal-foot"><span class="small muted">${pace}</span><button class="btn small" data-act="contrib" data-id="${g.id}">+ Add money</button></div>
@@ -806,6 +848,125 @@ function viewPlans() {
           ${g.deadline ? `<span class="sub">by ${fmtDate(g.deadline, true)}</span>` : ''}</button>
       </div>`).join('')}</section>` : empty('No milestones yet', 'Move in together, learn to dive, visit Japan…')}
     ${fab()}`;
+}
+
+function viewGoal(g) {
+  const gp = goalPlan(g);
+  const n = settings().names;
+  const pctTxt = (it) => (it.mode === 'pct' ? ` · ${num(it.pct)}% of price` : '');
+  const fRow = (it, value, sub, cls = '') => `
+    <button class="row" data-act="fund-edit" data-id="${g.id}" data-fid="${it.id}">
+      <span class="grow"><span class="title">${esc(it.label)}</span><span class="sub">${sub}</span></span>
+      <span class="amt ${cls}">${value}</span>
+    </button>`;
+  const p = gp.own ? Math.min(100, (gp.saved / gp.own) * 100) : 0;
+  const cs = [...(g.contributions || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const byA = sum(cs.filter((c) => c.by === 'a'), (c) => num(c.amount));
+  const byB = sum(cs.filter((c) => c.by === 'b'), (c) => num(c.amount));
+  const emiShare = gp.income && gp.emi ? (gp.emi / gp.income) * 100 : 0;
+
+  return `
+    <header class="top">
+      <button class="back" data-act="close-goal">‹ Plans</button>
+      <button class="btn small" data-act="edit" data-id="${g.id}">Edit</button>
+    </header>
+    <div class="goal-title"><span class="goal-icon">${g.icon || '⭐'}</span><div>
+      <h1>${esc(g.title)}</h1>
+      <p class="muted small">${dot(g.owner || 'joint')}${esc(nm(g.owner || 'joint'))}${g.deadline ? ` · by ${fmtDate(g.deadline, true)}` : ''}</p></div></div>
+
+    <section class="card">
+      <p class="eyebrow">You need to save</p>
+      <p class="huge">${money(gp.remaining)}</p>
+      <span class="bar"><span style="width:${Math.max(2, p)}%"></span></span>
+      <p class="small muted">${money(gp.saved)} saved of ${money(gp.own)} you need to arrange yourselves</p>
+      ${gp.months && gp.remaining ? `<p class="pace">Save <b>${money(gp.monthly)}</b>/month for ${gp.months} month${gp.months === 1 ? '' : 's'} to make it by ${fmtDate(g.deadline, true)}</p>`
+        : gp.own && !gp.remaining ? '<p class="pace pos">✓ You’ve saved enough for your share</p>'
+        : !g.deadline && gp.remaining ? '<p class="small muted">Add a target date to see how much to save each month.</p>' : ''}
+      <div class="calc">
+        <div><span>Price</span><b>${money(gp.base)}</b></div>
+        ${gp.extraTotal ? `<div><span>+ Extra costs</span><b>${money(gp.extraTotal)}</b></div>` : ''}
+        ${gp.extraTotal ? `<div class="sumline"><span>Total cost</span><b>${money(gp.total)}</b></div>` : ''}
+        ${gp.loanTotal ? `<div><span>− Loans</span><b>${money(gp.loanTotal)}</b></div>` : ''}
+        ${gp.otherTotal ? `<div><span>− Other money</span><b>${money(gp.otherTotal)}</b></div>` : ''}
+        <div class="sumline"><span>You arrange</span><b>${money(gp.own)}</b></div>
+        <div><span>− Saved so far</span><b>${money(gp.saved)}</b></div>
+        <div class="sumline strong"><span>Left to save</span><b>${money(gp.remaining)}</b></div>
+      </div>
+      ${gp.overFunded ? '<p class="small warn-text">Loans and other money add up to more than the total cost.</p>' : ''}
+    </section>
+
+    ${gp.loans.length ? `
+    <section class="card">
+      <p class="eyebrow">After you buy</p>
+      <p class="big">${money(gp.emi)}<span class="muted small"> EMI / month</span></p>
+      <p class="small muted">${money(gp.interest)} total interest over the loan${gp.loans.length > 1 ? 's' : ''}</p>
+      ${gp.income ? `<p class="small ${emiShare > 50 ? 'neg' : 'muted'}">That’s ${emiShare.toFixed(0)}% of your ${money(gp.income)} monthly take-home · ${money(Math.max(0, gp.income - gp.emi))} left each month</p>`
+        : '<p class="small muted">Add your monthly take-home in Edit to see how the EMI fits.</p>'}
+    </section>` : ''}
+
+    <h2 class="sec">Extra costs <span class="sec-amt">${money(gp.extraTotal)}</span></h2>
+    ${gp.extras.length ? `<section class="card list">${gp.extras.map((it) => fRow(it, money(gp.amt(it)), `Extra cost${pctTxt(it)}`)).join('')}</section>`
+      : empty('No extra costs', 'Stamp duty, registration, interiors, moving…')}
+    <button class="btn wide" data-act="fund-add" data-id="${g.id}" data-type="cost">+ Add extra cost</button>
+
+    <h2 class="sec">Loans <span class="sec-amt">${money(gp.loanTotal)}</span></h2>
+    ${gp.loans.length ? `<section class="card list">${gp.loans.map((l) => fRow(l, money(l.principal),
+      `${num(l.rate)}% · ${num(l.years)} yrs${pctTxt(l)} · EMI ${money(l.emi)}`)).join('')}</section>`
+      : empty('No loans', 'Home loan, car loan, personal loan…')}
+    <button class="btn wide" data-act="fund-add" data-id="${g.id}" data-type="loan">+ Add loan</button>
+
+    <h2 class="sec">Other money <span class="sec-amt">${money(gp.otherTotal)}</span></h2>
+    ${gp.others.length ? `<section class="card list">${gp.others.map((it) => fRow(it, money(gp.amt(it)), `Not from savings${pctTxt(it)}`)).join('')}</section>`
+      : empty('Nothing else yet', 'Gift from family, PF withdrawal, selling a car…')}
+    <button class="btn wide" data-act="fund-add" data-id="${g.id}" data-type="other">+ Add other money</button>
+
+    <h2 class="sec">Saved so far <span class="sec-amt">${money(gp.saved)}</span></h2>
+    ${cs.length ? `<section class="card list">
+      <div class="row split-row">${dot('a')}<span class="grow small">${esc(n.a)}</span><b>${money(byA)}</b></div>
+      <div class="row split-row">${dot('b')}<span class="grow small">${esc(n.b)}</span><b>${money(byB)}</b></div>
+      ${cs.map((c) => `
+        <div class="row"><span class="emoji">🐷</span><span class="grow"><span class="title">${money(num(c.amount))}</span>
+          <span class="sub">${dot(c.by)}${esc(nm(c.by))} · ${fmtDate(c.date)}</span></span>
+          <button class="x" data-act="contrib-del" data-id="${g.id}" data-cid="${c.id}" aria-label="Remove">×</button></div>`).join('')}
+    </section>` : empty('Nothing saved yet', 'Log money as you put it aside.')}
+    <button class="btn wide" data-act="contrib" data-id="${g.id}">+ Add money</button>
+    ${g.notes ? `<h2 class="sec">Notes</h2><section class="card"><p class="notes">${esc(g.notes)}</p></section>` : ''}`;
+}
+
+const FUND_META = {
+  cost: { title: 'Extra cost', label: 'What for', ph: 'Stamp duty & registration' },
+  loan: { title: 'Loan', label: 'Loan name', ph: 'Home loan' },
+  other: { title: 'Other money', label: 'Source', ph: 'Gift from family' },
+};
+
+function fundForm(g, type, it = {}) {
+  const m = FUND_META[type];
+  const fields = [
+    { name: 'label', label: m.label, placeholder: m.ph, required: true },
+    { name: 'mode', label: 'Enter as', type: 'seg', options: [['amt', 'Amount'], ['pct', '% of price']], default: 'amt' },
+    { name: 'amount', label: 'Amount', type: 'money', showIf: ['mode', 'amt'] },
+    { name: 'pct', label: `% of price (${money(num(g.target))})`, type: 'money', showIf: ['mode', 'pct'] },
+  ];
+  if (type === 'loan') {
+    fields.push({ name: 'rate', label: 'Interest rate (% per year)', type: 'money', default: '' });
+    fields.push({ name: 'years', label: 'Tenure (years)', type: 'money', default: '' });
+  }
+  fields.push({ name: 'note', label: 'Note', placeholder: type === 'loan' ? 'Bank, processing fee…' : '' });
+  formSheet({
+    title: it.id ? `Edit ${m.title.toLowerCase()}` : `Add ${m.title.toLowerCase()}`,
+    values: it,
+    fields,
+    onSubmit: (v) => {
+      const val = v.mode === 'pct' ? num(v.pct) : num(v.amount);
+      if (!(val > 0)) { document.getElementById('form-err').textContent = 'Enter an amount.'; throw new Error('invalid'); }
+      if (type === 'loan' && !(num(v.years) > 0)) { document.getElementById('form-err').textContent = 'Enter the loan tenure in years.'; throw new Error('invalid'); }
+      const cur = S.recs.get(g.id) || g;
+      const funding = cur.funding || [];
+      const next = it.id ? funding.map((x) => (x.id === it.id ? { ...x, ...v, type } : x)) : [...funding, { id: newId(), ...v, type }];
+      return save({ ...cur, funding: next });
+    },
+    onDelete: it.id ? () => { const cur = S.recs.get(g.id) || g; return save({ ...cur, funding: (cur.funding || []).filter((x) => x.id !== it.id) }); } : null,
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -881,7 +1042,7 @@ function formSheet({ title, fields, values = {}, submit = 'Save', onSubmit, onDe
     }
     const err = fields.find((f) => f.required && f.type === 'money' && !(out[f.name] > 0) && !f.showIf);
     if (err) { document.getElementById('form-err').textContent = `Enter ${err.label.toLowerCase()}.`; return; }
-    await onSubmit(out);
+    try { await onSubmit(out); } catch (e) { if (e && e.message === 'invalid') return; throw e; }
     closeSheet();
   };
   if (onDelete) document.getElementById('form-del').onclick = async () => {
@@ -975,13 +1136,17 @@ function goalForm(g = {}) {
       { name: 'goalType', label: 'Type', type: 'seg', options: [['money', 'Savings goal'], ['milestone', 'Milestone']], default: 'money' },
       { name: 'title', label: 'Name', placeholder: 'Emergency fund', required: true },
       { name: 'icon', label: 'Icon', type: 'emoji', options: GOAL_ICONS, default: '⭐' },
-      { name: 'target', label: 'Target amount', type: 'money', showIf: ['goalType', 'money'] },
+      { name: 'target', label: 'Target amount / price', type: 'money', showIf: ['goalType', 'money'] },
+      { name: 'income', label: 'Combined monthly take-home (optional, for EMI check)', type: 'money', showIf: ['goalType', 'money'] },
       { name: 'deadline', label: 'Target date', type: 'date' },
       { name: 'owner', label: 'Whose goal', type: 'seg', options: who3(), default: 'joint' },
       { name: 'notes', label: 'Notes', type: 'textarea' },
     ],
-    onSubmit: (v) => save({ contributions: [], done: false, ...g, ...v, kind: 'goal' }),
-    onDelete: g.id ? () => remove(g.id) : null,
+    onSubmit: async (v) => {
+      const saved = await save({ contributions: [], funding: [], done: false, ...g, ...v, kind: 'goal' });
+      if (!g.id && v.goalType !== 'milestone') { S.goalId = saved.id; renderMain(); }
+    },
+    onDelete: g.id ? async () => { S.goalId = null; await remove(g.id); } : null,
   });
 }
 
@@ -1262,7 +1427,11 @@ const ACT = {
   'copy-uid': async () => { try { await navigator.clipboard.writeText(S.user.uid); toast('Copied'); } catch { toast('Select and copy it manually'); } },
   signout: async () => { await F.disableFace(); await C.forgetKey(); S.remembered = false; clearSession(); await S.store.signOut(); },
   lock: async () => { if (S.remembered) { await C.forgetKey(); S.remembered = false; } lock(); },
-  tab: (d) => { S.tab = d.tab; if (d.tab !== 'trips') S.tripId = null; renderMain(); window.scrollTo(0, 0); },
+  tab: (d) => { S.tab = d.tab; if (d.tab !== 'trips') S.tripId = null; if (d.tab !== 'plans') S.goalId = null; renderMain(); window.scrollTo(0, 0); },
+  'open-goal': (d) => { S.tab = 'plans'; S.goalId = d.id; renderMain(); window.scrollTo(0, 0); },
+  'close-goal': () => { S.goalId = null; renderMain(); },
+  'fund-add': (d) => { const g = S.recs.get(d.id); if (g) fundForm(g, d.type); },
+  'fund-edit': (d) => { const g = S.recs.get(d.id); const it = g && (g.funding || []).find((x) => x.id === d.fid); if (it) fundForm(g, it.type, it); },
   month: (d) => { S.month = shiftMonth(S.month, Number(d.by)); renderMain(); },
   owner: (d) => { S.owner = d.owner; renderMain(); },
   settings: () => settingsSheet(),

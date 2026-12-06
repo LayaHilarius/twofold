@@ -266,3 +266,13 @@ h4.sec { margin: 22px 0 10px; }
 .split-row { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
 .row-btn { display: flex; flex-direction: column; min-width: 0; }
 .btn.paid { background: color-mix(in srgb, var(--pos) 14%, transparent); color: var(--pos); flex: none; }
+
+/* Goal plan */
+.goal-title { display: flex; align-items: center; gap: 14px; margin: 2px 0 14px; }
+.goal-title h1 { font-size: 26px; }
+.pace { margin-top: 10px; font-size: 14px; }
+.calc { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.calc > div { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); }
+.calc b { font: 600 15px var(--round); color: var(--ink); font-variant-numeric: tabular-nums; }
+.calc .sumline { border-top: 1px dashed var(--line); padding-top: 6px; color: var(--ink); font-weight: 600; }
+.calc .strong b { color: var(--accent); font-size: 17px; }
