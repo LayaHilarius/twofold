@@ -31,6 +31,20 @@ export class LocalStore {
   async putMany(recs) { const all = this._all(); recs.forEach(r => { all[r.id] = r; }); this._save(all); }
   async remove(id) { const all = this._all(); delete all[id]; this._save(all); }
   async signOut() {}
+  async getItem(id) { return this._all()[id] || null; }
+  // Extra encrypted collections (used by the trip planner)
+  col(name) {
+    const key = `tf_col_${name}`;
+    const read = () => { try { return JSON.parse(localStorage.getItem(key) || '{}'); } catch { return {}; } };
+    let listener = null;
+    const write = (all) => { localStorage.setItem(key, JSON.stringify(all)); if (listener) listener(Object.values(all)); };
+    return {
+      subscribe: (cb) => { listener = cb; cb(Object.values(read())); return () => { listener = null; }; },
+      get: async (id) => read()[id] || null,
+      put: async (rec) => { const all = read(); all[rec.id] = rec; write(all); },
+      remove: async (id) => { const all = read(); delete all[id]; write(all); },
+    };
+  }
 }
 
 export class FirebaseStore {
@@ -90,4 +104,19 @@ export class FirebaseStore {
     }
   }
   async remove(id) { await this.f.deleteDoc(this.f.doc(this.db, 'items', id)); }
+  async getItem(id) {
+    const snap = await this.f.getDoc(this.f.doc(this.db, 'items', id));
+    return snap.exists() ? { id, ...snap.data() } : null;
+  }
+  // Extra encrypted collections (used by the trip planner)
+  col(name) {
+    const { f, db } = this;
+    return {
+      subscribe: (cb, onError) => f.onSnapshot(f.collection(db, name),
+        (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))), (e) => onError && onError(e)),
+      get: async (id) => { const s = await f.getDoc(f.doc(db, name, id)); return s.exists() ? { id, ...s.data() } : null; },
+      put: async ({ id, ...data }) => f.setDoc(f.doc(db, name, id), data),
+      remove: async (id) => f.deleteDoc(f.doc(db, name, id)),
+    };
+  }
 }

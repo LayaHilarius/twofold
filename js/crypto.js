@@ -74,6 +74,21 @@ export async function decryptJSON(key, { iv, ct }, bindTo) {
   return JSON.parse(dec.decode(pt));
 }
 
+// Binary data (photos): encrypt the bytes directly.
+export async function encryptBytes(key, bytes, bindTo) {
+  const iv = randomBytes(12);
+  const params = { name: 'AES-GCM', iv };
+  if (bindTo) params.additionalData = enc.encode(bindTo);
+  const ct = await crypto.subtle.encrypt(params, key, bytes);
+  return { iv: toB64(iv), ct: toB64(new Uint8Array(ct)) };
+}
+
+export async function decryptBytes(key, { iv, ct }, bindTo) {
+  const params = { name: 'AES-GCM', iv: fromB64(iv) };
+  if (bindTo) params.additionalData = enc.encode(bindTo);
+  return new Uint8Array(await crypto.subtle.decrypt(params, key, fromB64(ct)));
+}
+
 const VERIFY = { check: 'twofold-vault-v1' };
 
 export async function makeVerifier(key) {

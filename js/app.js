@@ -650,7 +650,7 @@ function viewTrips() {
     </button>`;
   };
   return `
-    <header class="top"><h1>Trips</h1></header>
+    <header class="top"><h1>Trips</h1><a class="btn small" href="./trips/">🗺️ Day plans</a></header>
     ${upcoming.length ? upcoming.map(card).join('') : empty('No trips planned', 'Tap + to start planning one.')}
     ${past.length ? `<h2 class="sec">Past trips</h2>${past.map(card).join('')}` : ''}
     ${fab()}`;

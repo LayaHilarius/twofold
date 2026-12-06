@@ -32,6 +32,28 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
     }
 
+    // Trip planner (Twofold Trips): trips and days, encrypted like everything else
+    match /planner/{id} {
+      allow read, delete: if isUs();
+      allow create, update: if isUs()
+        && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
+        && request.resource.data.iv is string
+        && request.resource.data.ct is string
+        && request.resource.data.ct.size() < 300000
+        && request.resource.data.updatedAt is int;
+    }
+
+    // Outfit photos: compressed on the phone and encrypted before upload
+    match /plannerPhotos/{id} {
+      allow read, delete: if isUs();
+      allow create, update: if isUs()
+        && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
+        && request.resource.data.iv is string
+        && request.resource.data.ct is string
+        && request.resource.data.ct.size() < 1000000
+        && request.resource.data.updatedAt is int;
+    }
+
     // Everything else is closed.
     match /{document=**} {
       allow read, write: if false;
