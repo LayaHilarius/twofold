@@ -129,6 +129,56 @@ async function idbDel(id) {
 }
 function dropPhoto(id) { PH.remove(id).catch(() => {}); idbDel(id); }
 
+// Never wait forever: reject after ms with a TimeoutError
+function withTimeout(promise, ms, what) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => { const e = new Error(`${what} took too long`); e.name = 'TimeoutError'; rej(e); }, ms); })])
+    .finally(() => clearTimeout(t));
+}
+// Direct Firestore REST calls for the vault record (simple, no local cache to get stuck)
+function restUrl(id, query = '') {
+  const c = FIREBASE_CONFIG;
+  return `https://firestore.googleapis.com/v1/projects/${c.projectId}/databases/(default)/documents/vaults/${id}?key=${encodeURIComponent(c.apiKey)}${query}`;
+}
+async function restFetch(url, opts, ms) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store', credentials: 'omit' }); }
+  finally { clearTimeout(t); }
+}
+async function getVaultMeta(id) {
+  if (FIREBASE_CONFIG) {
+    try {
+      const r = await restFetch(restUrl(id), {}, 9000);
+      if (r.status === 404) return null;
+      if (r.status === 403) { const e = new Error('permission'); e.code = 'permission-denied'; throw e; }
+      if (r.ok) { const j = await r.json(); return { id, check: j.fields && j.fields.check && j.fields.check.stringValue }; }
+    } catch (e) { if (e && e.code === 'permission-denied') throw e; /* fall back to the SDK (e.g. offline cache) */ }
+  }
+  return withTimeout(S.store.col('vaults').get(id), 12000, 'Contacting the vault');
+}
+async function createVaultMeta(id, check) {
+  const createdAt = Date.now();
+  if (FIREBASE_CONFIG) {
+    try {
+      const r = await restFetch(restUrl(id, '&currentDocument.exists=false'), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { v: { integerValue: '1' }, check: { stringValue: check }, createdAt: { integerValue: String(createdAt) } } }),
+      }, 12000);
+      if (r.ok) return;
+      if (r.status === 403) { const e = new Error('permission'); e.code = 'permission-denied'; throw e; }
+    } catch (e) { if (e && e.code === 'permission-denied') throw e; }
+  }
+  await withTimeout(S.store.col('vaults').put({ id, v: 1, check, createdAt }), 15000, 'Creating the vault');
+}
+
+function stuckScreen(title, detail) {
+  gate(`<h1>${esc(title)}</h1><p class="muted center">${esc(detail)}</p>
+    <button class="btn primary" data-act="reload">Try again</button>
+    ${V.faceInfo() ? '<button class="btn" data-act="use-pass">Use passphrase instead</button>' : ''}
+    <button class="btn link small" data-act="reset-phone">Still stuck? Reset this phone’s vault settings</button>`);
+}
+
 function toast(msg, action) {
   $toast.innerHTML = `<span>${esc(msg)}</span>${action ? `<button data-act="${action.act}">${esc(action.label)}</button>` : ''}`;
   $toast.classList.toggle('has-action', !!action);
@@ -247,6 +297,7 @@ async function onRaw(raw) {
   S.recs = next;
   const first = !S.loaded;
   S.loaded = true;
+  if (S.view === 'gate' && VAULT && first) S.view = 'main';
   if (first) {
     setTimeout(() => pingPresence(true), 0);
     if (S.pendingImport) { const p = S.pendingImport; S.pendingImport = null; importSheet(p); }
@@ -303,6 +354,10 @@ async function openSpace(v) {
   S.view = 'main';
   renderNow();
   S.unsub = D.subscribe(onRaw, syncError);
+  const opened = VAULT;
+  setTimeout(() => {
+    if (VAULT === opened && !S.loaded) stuckScreen('Still loading your trips…', 'Your vault is open but the trips haven’t arrived yet. Check your internet, and that the latest rules are published in Firebase → Firestore → Rules.');
+  }, 20000);
   setTimeout(offerLegacyMove, 1500);
 }
 
@@ -323,14 +378,15 @@ function renderVaultGate(err = '') {
     e.preventDefault();
     const name = f.vname.value.trim(), pass = f.vpass.value, remember = f.remember.checked;
     if (V.normName(name).length < 3) return renderVaultGate('Use a vault name of at least 3 characters.');
-    gateMsg('Opening the vault…', true);
+    gateMsg('Checking the passphrase…', true);
     let v;
-    try { v = await V.deriveVault(name, pass); } catch { return renderVaultGate('This phone couldn’t open the vault.'); }
-    const meta = S.store.col('vaults');
+    try { v = await withTimeout(V.deriveVault(name, pass), 20000, 'Checking the passphrase'); } catch { return renderVaultGate('This phone couldn’t check the passphrase. Try again.'); }
     let doc = null;
-    try { doc = await meta.get(v.id); } catch (er) {
+    gateMsg('Contacting your vault…', true);
+    try { doc = await getVaultMeta(v.id); } catch (er) {
       if (er && er.code === 'permission-denied') return renderRulesNeeded();
-      return renderVaultGate('Couldn’t reach the vault. Check your internet.');
+      if (er && er.name === 'TimeoutError') return stuckScreen('Can’t reach the vault', 'The database didn’t answer. Check your internet, and that the latest rules are published in Firebase → Firestore → Rules.');
+      return renderVaultGate(`Couldn’t reach the vault (${er.code || er.message}). Check your internet.`);
     }
     if (doc) {
       if (!(await V.verifyCheck(v.key, doc.check))) return renderVaultGate('That name and passphrase don’t match.');
@@ -356,9 +412,10 @@ function renderVaultGate(err = '') {
       const nv = S.newVault; S.newVault = null;
       gateMsg('Creating your vault…', true);
       try {
-        await meta.put({ id: nv.id, v: 1, check: await V.encryptCheck(nv.key), createdAt: Date.now() });
+        await createVaultMeta(nv.id, await V.encryptCheck(nv.key));
       } catch (er) {
         if (er && er.code === 'permission-denied') return renderRulesNeeded();
+        if (er && er.name === 'TimeoutError') return stuckScreen('Can’t reach the vault', 'The database didn’t answer. Check your internet, and that the latest rules are published in Firebase → Firestore → Rules.');
         return renderVaultGate('Couldn’t create the vault. Check your internet.');
       }
       const full = { id: nv.id, key: nv.key, name: nv.name, secret: nv.secret };
@@ -433,6 +490,7 @@ async function finishFace(out) {
   toast(mode === 'strong' ? 'Face ID is on 🙂' : 'Face ID is on (basic mode)');
 }
 function faceErr(e) {
+  if (e && e.name === 'TimeoutError') return 'Face ID didn’t respond. Tap to try again, or use the passphrase.';
   if (e && e.name === 'NotAllowedError') return 'Face ID was cancelled or timed out. Try again.';
   if (e && e.name === 'SecurityError') return 'Face ID only works on the real app address.';
   return (e && e.message) || 'Face ID didn’t work.';
@@ -591,7 +649,7 @@ function renderNow() {
   }
 }
 function renderInner() {
-  if (!S.loaded) { $app.innerHTML = '<div class="gate"><div class="spinner"></div></div>'; return; }
+  if (!S.loaded) { $app.innerHTML = '<div class="gate"><p class="muted center">Loading your trips…</p><div class="spinner"></div></div>'; return; }
   const { tripId, page } = route();
   const trip = tripId && S.recs.get(tripId);
   if (!trip || trip.kind !== 'trip') { $app.innerHTML = viewTrips(); finish(); return; }
@@ -1504,12 +1562,23 @@ const ACT = {
     removeMany([d.id], 'Photo', () => dropPhoto(d.id));
   },
   'face-unlock': async (d) => {
+    if (!d.auto) gateMsg('Look at your phone…', true);
     try {
-      const v = await V.faceUnlock();
+      // automatic try: give up quickly if iPhone doesn't show Face ID; a tap gets longer
+      const v = await V.faceUnlock(d.auto ? 12000 : 30000);
       await openSpace(v);
     } catch (e) {
-      renderFaceGate(false, d.auto && e && e.name === 'NotAllowedError' ? '' : faceErr(e));
+      V.cancelFace();
+      const quiet = d.auto && e && (e.name === 'NotAllowedError' || e.name === 'TimeoutError');
+      renderFaceGate(false, quiet ? '' : faceErr(e));
     }
+  },
+  'reset-phone': async () => {
+    if (!confirm('Reset vault settings on this phone? Your trips stay safe in the vault. You’ll enter the vault name and passphrase again.')) return;
+    V.cancelFace();
+    await V.faceOff();
+    try { localStorage.removeItem('tt_face_skip'); } catch { /* ignore */ }
+    location.reload();
   },
   'use-pass': () => renderVaultGate(),
   'face-skip': () => { try { localStorage.setItem('tt_face_skip', '1'); } catch { /* ignore */ } closeSheet(); toast('You can turn on Face ID later at the bottom of the trips list'); },

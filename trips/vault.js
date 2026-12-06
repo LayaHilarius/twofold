@@ -132,10 +132,22 @@ export async function faceCreate(label) {
   });
   return { credId: toB64(new Uint8Array(cred.rawId)), prfSalt, out: prfOut(cred) };
 }
-export async function faceAssert(credId, prfSalt) {
-  const publicKey = { challenge: randomBytes(32), rpId: location.hostname, allowCredentials: [{ type: 'public-key', id: fromB64(credId) }], userVerification: 'required', timeout: 60000 };
+// Only one Face ID request can be pending; a stuck one is cancelled before the next
+let pending = null;
+export function cancelFace() { if (pending) { try { pending.abort(); } catch { /* ignore */ } pending = null; } }
+export async function faceAssert(credId, prfSalt, timeoutMs = 30000) {
+  cancelFace();
+  const ctrl = new AbortController();
+  pending = ctrl;
+  const publicKey = { challenge: randomBytes(32), rpId: location.hostname, allowCredentials: [{ type: 'public-key', id: fromB64(credId) }], userVerification: 'required', timeout: timeoutMs };
   if (prfSalt) publicKey.extensions = { prf: { eval: { first: fromB64(prfSalt) } } };
-  return prfOut(await navigator.credentials.get({ publicKey }));
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return prfOut(await navigator.credentials.get({ publicKey, signal: ctrl.signal }));
+  } catch (e) {
+    if (ctrl.signal.aborted) { const err = new Error('Face ID didn’t respond'); err.name = 'TimeoutError'; throw err; }
+    throw e;
+  } finally { clearTimeout(timer); if (pending === ctrl) pending = null; }
 }
 export async function faceFinish({ vault, credId, prfSalt, out }) {
   const base = { v: 1, credId, id: vault.id, name: vault.name };
@@ -151,17 +163,17 @@ export async function faceFinish({ vault, credId, prfSalt, out }) {
   localStorage.setItem(FACE, JSON.stringify({ ...base, mode: 'basic' }));
   return 'basic';
 }
-export async function faceUnlock() {
+export async function faceUnlock(timeoutMs) {
   const fi = faceInfo();
   if (!fi) throw new Error('Face ID isn’t set up');
   if (fi.mode === 'strong') {
-    const out = await faceAssert(fi.credId, fi.prfSalt);
+    const out = await faceAssert(fi.credId, fi.prfSalt, timeoutMs);
     if (!out) throw new Error('Face ID didn’t return a key');
     const wk = await wrapKey(out);
     const secret = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(fi.iv) }, wk, fromB64(fi.ct)));
     return { ...(await fromSecret(secret)), name: fi.name };
   }
-  await faceAssert(fi.credId, null);
+  await faceAssert(fi.credId, null, timeoutMs);
   const v = await loadVault();
   if (!v) throw new Error('Saved vault missing');
   return v;
