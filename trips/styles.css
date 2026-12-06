@@ -201,3 +201,5 @@ input[type="date"].input { min-height: 48px; }
 .timeline.no-times li { grid-template-columns: 14px 1fr; padding-left: 16px; }
 .timeline.no-times li::before { left: 22px; }
 .timeline.no-times .t-time { display: none; }
+.names-btn { display: block; margin: 26px auto 0; font-size: 14px; color: var(--muted); padding: 8px 12px; }
+.names-btn span { color: var(--accent); font-weight: 600; }

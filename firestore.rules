@@ -32,25 +32,21 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
     }
 
-    // Trip planner (Twofold Trips): trips and days, encrypted like everything else
-    match /planner/{id} {
-      allow read, delete: if isUs();
-      allow create, update: if isUs()
-        && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
-        && request.resource.data.iv is string
-        && request.resource.data.ct is string
-        && request.resource.data.ct.size() < 300000
+    // Twofold Trips: open access (no login), by choice. Shape and size are still checked.
+    // Twofold's money data above stays locked to the two user IDs.
+    match /openTrips/{id} {
+      allow read, delete: if true;
+      allow create, update: if request.resource.data.keys().hasOnly(['data', 'updatedAt'])
+        && request.resource.data.data is string
+        && request.resource.data.data.size() < 200000
         && request.resource.data.updatedAt is int;
     }
 
-    // Outfit photos: compressed on the phone and encrypted before upload
-    match /plannerPhotos/{id} {
-      allow read, delete: if isUs();
-      allow create, update: if isUs()
-        && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
-        && request.resource.data.iv is string
-        && request.resource.data.ct is string
-        && request.resource.data.ct.size() < 1000000
+    match /openTripPhotos/{id} {
+      allow read, delete: if true;
+      allow create, update: if request.resource.data.keys().hasOnly(['b64', 'updatedAt'])
+        && request.resource.data.b64 is string
+        && request.resource.data.b64.size() < 1000000
         && request.resource.data.updatedAt is int;
     }
 

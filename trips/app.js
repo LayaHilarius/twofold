@@ -1,15 +1,13 @@
 // Twofold Trips — a day-by-day trip planner for two.
-// Same login, vault passphrase and end-to-end encryption as Twofold.
+// Open access: no login. Trip data lives in its own Firestore collections
+// (openTrips / openTripPhotos), separate from Twofold's encrypted money data.
 import { FIREBASE_CONFIG } from '../js/config.js';
 import { LocalStore, FirebaseStore } from '../js/store.js';
-import * as C from '../js/crypto.js';
-import * as F from '../js/faceid.js';
 import { parseItinerary, splitTime } from './parse.js';
 
 const S = {
-  store: null, user: null, meta: null, key: null, remembered: false,
-  recs: new Map(), cache: new Map(), seq: 0, unsub: null, view: 'boot',
-  names: { a: 'Me', b: 'Partner' }, photoURL: new Map(), pendingImport: null, loaded: false,
+  store: null, recs: new Map(), cache: new Map(), unsub: null, view: 'boot',
+  photoURL: new Map(), pendingImport: null, loaded: false,
 };
 let P = null;   // planner collection (trips + days)
 let PH = null;  // planner photos collection
@@ -27,7 +25,14 @@ const EMOJIS = ['🏔️', '🏖️', '🏝️', '🏙️', '🌲', '⛩️', '�
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function newId() { return crypto.randomUUID ? crypto.randomUUID() : C.toB64(C.randomBytes(15)).replace(/[+/=]/g, 'x'); }
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function bytesToB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); }
+function b64ToBytes(b64) { const bin = atob(b64); const u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); return u8; }
+const NAMES_ID = 'names';
+function names() { const n = S.recs.get(NAMES_ID); return { a: (n && n.a) || 'Me', b: (n && n.b) || 'Partner' }; }
 function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -69,11 +74,11 @@ const daysOf = (tripId) => [...S.recs.values()].filter((r) => r.kind === 'day' &
 async function save(obj, quiet) {
   obj.id = obj.id || newId();
   obj.updatedAt = Date.now();
-  const enc = await C.encryptJSON(S.key, obj, obj.id);
-  S.cache.set(obj.id, { ct: enc.ct, obj });
+  const data = JSON.stringify(obj);
+  S.cache.set(obj.id, { data, obj });
   S.recs.set(obj.id, obj);
   if (!quiet) render();
-  P.put({ id: obj.id, ...enc, updatedAt: obj.updatedAt }).catch((e) => syncError(e));
+  P.put({ id: obj.id, data, updatedAt: obj.updatedAt }).catch((e) => syncError(e));
   return obj;
 }
 function removeRec(id) {
@@ -85,21 +90,18 @@ function syncError(e) {
   toast(`Not saved: ${(e && (e.code || e.message)) || e}`);
 }
 
-async function onRaw(raw) {
-  const seq = ++S.seq;
+function onRaw(raw) {
   const next = new Map();
   for (const r of raw) {
     const c = S.cache.get(r.id);
-    if (c && c.ct === r.ct) { next.set(r.id, c.obj); continue; }
+    if (c && c.data === r.data) { next.set(r.id, c.obj); continue; }
     try {
-      const obj = await C.decryptJSON(S.key, r, r.id);
+      const obj = JSON.parse(r.data);
       obj.id = r.id;
-      S.cache.set(r.id, { ct: r.ct, obj });
+      S.cache.set(r.id, { data: r.data, obj });
       next.set(r.id, obj);
-    } catch { /* not ours / corrupted */ }
-    if (!S.key) return;
+    } catch { /* skip broken record */ }
   }
-  if (seq !== S.seq || !S.key) return;
   S.recs = next;
   S.loaded = true;
   if (S.pendingImport) { const p = S.pendingImport; S.pendingImport = null; importSheet(p); }
@@ -107,7 +109,7 @@ async function onRaw(raw) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Boot, auth, vault (same vault as Twofold)                            */
+/* Boot (no login)                                                      */
 /* ------------------------------------------------------------------ */
 async function boot() {
   gateMsg('Opening…', true);
@@ -116,49 +118,12 @@ async function boot() {
   try { await S.store.init(); } catch {
     return gateMsg('Couldn’t load. Check your internet and try again.', false, true);
   }
-  S.store.onAuth((user) => {
-    S.user = user;
-    if (!user) { clearSession(); renderLogin(); return; }
-    afterAuth();
-  });
-}
-
-async function afterAuth() {
-  gateMsg('Checking your vault…', true);
-  try { S.meta = await S.store.getMeta(); } catch (e) {
-    if (e && e.code === 'permission-denied') return gate(`<h1>Not allowed</h1><p class="muted center">This account isn’t on Twofold’s allow-list.</p>${signOutBtn()}`);
-    return gateMsg(e.message || String(e), false, true);
-  }
-  if (!S.meta) return gate(`<h1>Set up Twofold first</h1><p class="muted center">Open the Twofold app and create your vault, then come back here.</p><a class="btn primary" href="../">Open Twofold</a>`);
-  const k = await C.loadRememberedKey();
-  if (k && await C.checkVerifier(k, S.meta.verifier)) { S.remembered = true; return openVault(k); }
-  renderUnlock();
-}
-
-async function openVault(key) {
-  S.key = key;
-  P = S.store.col('planner');
-  PH = S.store.col('plannerPhotos');
+  P = S.store.col('openTrips');
+  PH = S.store.col('openTripPhotos');
   S.view = 'main';
-  try {
-    const rec = await S.store.getItem('settings');
-    if (rec) { const s = await C.decryptJSON(key, rec, 'settings'); if (s && s.names) S.names = { ...S.names, ...s.names }; }
-  } catch { /* names are optional */ }
   render();
   S.unsub = P.subscribe(onRaw, (e) => syncError(e));
 }
-
-function clearSession() {
-  if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } }
-  S.unsub = null; S.key = null; S.recs = new Map(); S.cache = new Map(); S.seq++; S.loaded = false;
-  S.photoURL.forEach((u) => URL.revokeObjectURL(u)); S.photoURL.clear();
-  closeSheet();
-}
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { S.hiddenAt = Date.now(); return; }
-  if (S.key && !S.remembered && S.hiddenAt && Date.now() - S.hiddenAt > 3 * 60 * 1000) { clearSession(); renderUnlock(); }
-});
 
 /* ---------- gate screens ---------- */
 const LOGO = '<div class="logo">🏔️</div>';
@@ -166,53 +131,8 @@ function gate(inner) { S.view = 'gate'; $app.innerHTML = `<div class="gate">${LO
 function gateMsg(msg, spin, retry) {
   gate(`<p class="muted center">${esc(msg)}</p>${spin ? '<div class="spinner"></div>' : ''}${retry ? '<button class="btn primary" data-act="reload">Try again</button>' : ''}`);
 }
-function signOutBtn() { return S.store && S.store.mode === 'firebase' ? '<button class="btn link" data-act="signout">Sign out</button>' : ''; }
-
-function renderLogin(err = '') {
-  gate(`
-    <h1>Twofold Trips</h1>
-    <p class="muted center">Sign in with your Twofold account.</p>
-    <form class="stack" id="auth-form">
-      <input class="input" name="email" type="email" placeholder="Email" autocomplete="username" required>
-      <input class="input" name="pw" type="password" placeholder="Password" autocomplete="current-password" required>
-      ${err ? `<p class="error">${esc(err)}</p>` : ''}
-      <button class="btn primary" type="submit">Sign in</button>
-    </form>`);
-  const f = document.getElementById('auth-form');
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    try { await S.store.signIn(f.email.value.trim(), f.pw.value); }
-    catch (er) { renderLogin(/invalid|wrong|not-found/.test(er.code || '') ? 'Email or password is wrong.' : (er.message || 'Sign-in failed.')); }
-  };
-}
-
-function renderUnlock(err = '') {
-  const face = !!F.faceInfo();
-  gate(`
-    <h1>Unlock</h1>
-    ${face ? '<button class="btn primary" data-act="face-unlock">Unlock with Face ID</button>' : ''}
-    <p class="muted center">${face ? 'or enter' : 'Enter'} your Twofold vault passphrase.</p>
-    <form class="stack" id="unlock-form">
-      <input class="input" name="p" type="password" placeholder="Vault passphrase" required autocomplete="current-password">
-      <label class="check"><input type="checkbox" name="remember" checked> Keep unlocked on this iPhone</label>
-      ${err ? `<p class="error">${esc(err)}</p>` : ''}
-      <button class="btn ${face ? '' : 'primary'}" type="submit">Unlock</button>
-    </form>
-    ${signOutBtn()}`);
-  const f = document.getElementById('unlock-form');
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    const p = f.p.value, remember = f.remember.checked;
-    gateMsg('Unlocking…', true);
-    const key = await C.deriveKey(p, S.meta.salt, S.meta.iterations || C.ITERATIONS);
-    if (!(await C.checkVerifier(key, S.meta.verifier))) return renderUnlock('That passphrase doesn’t match.');
-    S.remembered = remember ? await C.rememberKey(key) : false;
-    openVault(key);
-  };
-}
-
 function renderRulesNeeded() {
-  clearSession();
+  if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } S.unsub = null; }
   gate(`<h1>One more step</h1>
     <p class="muted center">Firebase doesn’t allow the trip planner yet. Paste the updated <b>firestore.rules</b> into Firebase → Firestore → Rules and click Publish, then reopen this page.</p>
     <button class="btn primary" data-act="reload">I’ve published them</button>`);
@@ -232,7 +152,7 @@ function go(tripId, page = 0) {
 window.addEventListener('hashchange', () => { if (!readImportFromHash()) { render(); window.scrollTo(0, 0); } });
 
 function render() {
-  if (S.view !== 'main' || !S.key) return;
+  if (S.view !== 'main') return;
   if (!S.loaded) { $app.innerHTML = '<div class="gate"><div class="spinner"></div></div>'; return; }
   const { tripId, page } = route();
   const trip = tripId && S.recs.get(tripId);
@@ -273,6 +193,7 @@ function viewTrips() {
       ${upcoming.length ? upcoming.map(card).join('') : '<div class="empty"><p>No trips yet</p><p class="muted small">Create one, or paste an itinerary from your travel agent.</p></div>'}
       <button class="btn primary wide" data-act="trip-new">+ New trip</button>
       ${past.length ? `<h2 class="sec">Past trips</h2>${past.map(card).join('')}` : ''}
+      <button class="names-btn" data-act="names-edit">👫 ${esc(names().a)} &amp; ${esc(names().b)} · <span>Edit names</span></button>
     </div>`;
 }
 
@@ -357,7 +278,7 @@ function viewDay(trip, day, pg, total) {
     const photos = o.photos || [];
     return `
       <div class="outfit">
-        <p class="who"><span class="dot dot-${who}"></span>${esc(S.names[who])}</p>
+        <p class="who"><span class="dot dot-${who}"></span>${esc(names()[who])}</p>
         <div class="pgrid">
           ${photos.map((p) => `<button class="ph" data-act="photo-view" data-day="${day.id}" data-who="${who}" data-pid="${p.id}"><img data-pid="${p.id}" alt="Outfit photo"></button>`).join('')}
           <label class="ph add"><span>＋</span><small>Photo</small><input type="file" accept="image/*" multiple hidden data-upload="1" data-day="${day.id}" data-who="${who}"></label>
@@ -456,8 +377,7 @@ async function uploadPhotos(dayId, who, files) {
     try {
       const bytes = await compress(f);
       const pid = newId();
-      const enc = await C.encryptBytes(S.key, bytes, pid);
-      await PH.put({ id: pid, ...enc, updatedAt: Date.now() });
+      await PH.put({ id: pid, b64: bytesToB64(bytes), updatedAt: Date.now() });
       S.photoURL.set(pid, URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })));
       added.push({ id: pid });
     } catch (e) {
@@ -479,7 +399,7 @@ async function photoURL(pid) {
   if (S.photoURL.has(pid)) return S.photoURL.get(pid);
   const rec = await PH.get(pid);
   if (!rec) return null;
-  const bytes = await C.decryptBytes(S.key, rec, pid);
+  const bytes = b64ToBytes(rec.b64);
   const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
   S.photoURL.set(pid, url);
   return url;
@@ -649,7 +569,7 @@ function notesSheet(day) {
 function outfitNoteSheet(day, who) {
   const o = (day.outfits || {})[who] || {};
   formSheet({
-    title: `${S.names[who]}’s outfit`, values: { note: o.note || '' },
+    title: `${names()[who]}’s outfit`, values: { note: o.note || '' },
     fields: [{ name: 'note', label: 'What I’m wearing', type: 'textarea', rows: 4, placeholder: 'Beige puffer, white beanie, brown snow boots' }],
     onSubmit: (v) => {
       const d = dayOf(day.id);
@@ -661,7 +581,7 @@ function outfitNoteSheet(day, who) {
 }
 
 function photoViewer(day, who, pid) {
-  openSheet(`${S.names[who]}’s outfit`, `
+  openSheet(`${names()[who]}’s outfit`, `
     <div class="viewer"><img id="viewer-img" alt="Outfit photo"></div>
     <div class="stack"><button class="btn link danger" data-act="photo-del" data-day="${day.id}" data-who="${who}" data-pid="${pid}">Delete photo</button></div>`);
   photoURL(pid).then((u) => { const i = document.getElementById('viewer-img'); if (i && u) i.src = u; });
@@ -673,7 +593,7 @@ function readImportFromHash() {
   if (!m) return false;
   try {
     const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = new TextDecoder().decode(C.fromB64(b64 + '==='.slice((b64.length + 3) % 4)));
+    const json = new TextDecoder().decode(b64ToBytes(b64 + '==='.slice((b64.length + 3) % 4)));
     S.pendingImport = JSON.parse(json);
   } catch { toast('That import link is broken'); }
   history.replaceState(null, '', location.pathname + '#/');
@@ -722,14 +642,11 @@ function toggleIn(day, listName, id) {
 
 const ACT = {
   reload: () => location.reload(),
-  signout: async () => { await C.forgetKey(); clearSession(); await S.store.signOut(); },
-  'face-unlock': async () => {
-    try {
-      const key = await F.unlockWithFace();
-      if (!(await C.checkVerifier(key, S.meta.verifier))) throw new Error('Face ID key doesn’t match');
-      openVault(key);
-    } catch (e) { renderUnlock(e && e.name === 'NotAllowedError' ? '' : (e.message || 'Face ID didn’t work')); }
-  },
+  'names-edit': () => formSheet({
+    title: 'Our names', values: names(),
+    fields: [{ name: 'a', label: 'Name 1', required: true }, { name: 'b', label: 'Name 2', required: true }],
+    onSubmit: (v) => save({ id: NAMES_ID, kind: 'names', a: v.a, b: v.b }),
+  }),
   'close-sheet': () => closeSheet(),
   'trip-new': () => tripSheet(null),
   'trip-edit': (d) => tripSheet(S.recs.get(d.trip)),
