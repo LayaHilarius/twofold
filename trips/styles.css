@@ -365,3 +365,10 @@ body.drag-active, body.drag-active * { user-select: none !important; -webkit-use
 .lead { padding: 10px 4px; border-radius: 12px; background: var(--soft); font-size: 13px; font-weight: 600; text-align: center; }
 .lead.on { background: var(--accent); color: var(--accent-ink); }
 .pos { color: var(--pos); }
+
+/* Face ID */
+.faceicon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.faceicon.xl { width: 64px; height: 64px; stroke-width: 1.4; animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+.faceauto { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 40px; color: var(--accent); }
+.facebtn { width: 100%; padding: 15px 18px; }

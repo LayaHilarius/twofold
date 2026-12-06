@@ -21,6 +21,7 @@ const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet');
 const $toast = document.getElementById('toast');
 
+const FACE_ICON = '<svg viewBox="0 0 24 24" class="faceicon" aria-hidden="true"><path d="M7 3H5a2 2 0 0 0-2 2v2M17 3h2a2 2 0 0 1 2 2v2M7 21H5a2 2 0 0 1-2-2v-2M17 21h2a2 2 0 0 0 2-2v-2M9 9v1.5M15 9v1.5M12 9v4.5h-1M9 16.5c1.8 1.4 4.2 1.4 6 0"/></svg>';
 const LOOKS = [['matching', 'Matching'], ['snow', 'Snow-day'], ['cozy', 'Cozy'], ['dressy', 'Dressy']];
 const EMOJIS = ['🏔️', '🏖️', '🏝️', '🏙️', '🌲', '⛩️', '🕌', '🏕️', '🚗', '✈️', '🚆', '❄️', '🌸', '🎒'];
 const REACTIONS = ['❤️', '🔥', '😍', '👀'];
@@ -275,9 +276,17 @@ async function boot() {
   try { await S.store.init(); } catch {
     return gateMsg('Couldn’t load. Check your internet and try again.', false, true);
   }
-  const saved = await V.loadVault();
-  if (saved && saved.id && saved.key) await openSpace(saved);
-  else renderVaultGate();
+  if (V.faceInfo()) renderFaceGate(true);
+  else {
+    const saved = await V.loadVault();
+    if (saved && saved.id && saved.key) await openSpace(saved);
+    else renderVaultGate();
+  }
+  // With Face ID: after a minute away, reopen fresh so Face ID is asked again
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { S.hiddenAt = Date.now(); return; }
+    if (V.faceInfo() && VAULT && S.hiddenAt && Date.now() - S.hiddenAt > 60000) location.reload();
+  });
   setInterval(() => pingPresence(), 25000);
   setInterval(checkAlarms, 30000);
   setTimeout(checkAlarms, 3000);
@@ -302,7 +311,7 @@ function renderVaultGate(err = '') {
     <h1>Our trip vault</h1>
     <p class="muted center">A private, encrypted space for the two of you. Use the same vault name and passphrase on both phones.</p>
     <form class="stack" id="vault-form" autocomplete="off">
-      <input class="input" name="vname" placeholder="Vault name (e.g. laya-and-arjun)" required autocapitalize="none" autocorrect="off" spellcheck="false">
+      <input class="input" name="vname" placeholder="Vault name (e.g. laya-and-abhi)" required autocapitalize="none" autocorrect="off" spellcheck="false">
       <input class="input" name="vpass" type="password" placeholder="Passphrase (10+ characters)" minlength="10" required autocomplete="current-password">
       <label class="check"><input type="checkbox" name="remember" checked> Keep unlocked on this phone</label>
       ${err ? `<p class="error">${esc(err)}</p>` : ''}
@@ -326,8 +335,9 @@ function renderVaultGate(err = '') {
     if (doc) {
       if (!(await V.verifyCheck(v.key, doc.check))) return renderVaultGate('That name and passphrase don’t match.');
       const full = { ...v, name };
-      if (remember) await V.rememberVault(full);
+      if (remember && !V.faceInfo()) await V.rememberVault({ id: v.id, key: v.key, name });
       await openSpace(full);
+      setTimeout(offerFace, 1200);
       return;
     }
     // New vault
@@ -351,14 +361,81 @@ function renderVaultGate(err = '') {
         if (er && er.code === 'permission-denied') return renderRulesNeeded();
         return renderVaultGate('Couldn’t create the vault. Check your internet.');
       }
-      const full = { id: nv.id, key: nv.key, name: nv.name };
-      if (nv.remember) await V.rememberVault(full);
+      const full = { id: nv.id, key: nv.key, name: nv.name, secret: nv.secret };
+      if (nv.remember) await V.rememberVault({ id: nv.id, key: nv.key, name: nv.name });
       setMe('a');
       await openSpace(full);
       patch('names', { kind: 'names', a: fn.a.value.trim(), b: fn.b.value.trim() });
       toast('Vault created. Share the name and passphrase with your partner.');
+      setTimeout(offerFace, 2500);
     };
   };
+}
+
+function renderFaceGate(auto, err = '') {
+  const fi = V.faceInfo() || {};
+  if (auto) {
+    gate(`<div class="faceauto">${FACE_ICON.replace('class="faceicon"', 'class="faceicon xl"')}<p class="muted">Unlocking ${esc(fi.name || 'your vault')}…</p></div>`);
+    const go = () => ACT['face-unlock']({ auto: '1' });
+    if (document.visibilityState === 'visible') go();
+    else document.addEventListener('visibilitychange', function once() {
+      if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', once); go(); }
+    });
+    return;
+  }
+  gate(`
+    <h1>Our trip vault</h1>
+    <p class="muted center">🔐 ${esc(fi.name || '')}</p>
+    <button class="btn primary facebtn" data-act="face-unlock">${FACE_ICON} Unlock with Face ID</button>
+    ${err ? `<p class="error">${esc(err)}</p>` : ''}
+    <button class="btn link" data-act="use-pass">Use passphrase instead</button>`);
+}
+
+function offerFace() {
+  if (!VAULT || V.faceInfo() || !V.faceSupported()) return;
+  try { if (localStorage.getItem('tt_face_skip')) return; } catch { /* ignore */ }
+  if ($sheet.classList.contains('open')) { setTimeout(offerFace, 3000); return; }
+  openSheet('Use Face ID next time?', `
+    <div class="stack">
+      <p class="big-emoji">🙂</p>
+      <p>Open your vault with a glance instead of typing the passphrase. It also locks again when you leave the app for more than a minute.</p>
+      <button class="btn primary facebtn" data-act="face-setup">${FACE_ICON} Set up Face ID</button>
+      <button class="btn link" data-act="face-skip">Not now</button>
+    </div>`);
+}
+function faceStep(step, err = '') {
+  const body = {
+    pass: `<form class="stack" id="face-pass"><p>Enter your vault passphrase once to link it to Face ID on this phone.</p>
+      <input class="input" name="p" type="password" placeholder="Vault passphrase" required autocomplete="current-password">
+      ${err ? `<p class="error">${esc(err)}</p>` : ''}<button class="btn primary" type="submit">Continue</button></form>`,
+    create: `<div class="stack"><p>Tap below and look at your phone. It saves a passkey for Twofold Trips in your iCloud Keychain.</p>
+      ${err ? `<p class="error">${esc(err)}</p>` : ''}<button class="btn primary facebtn" data-act="face-create">${FACE_ICON} Set up Face ID</button></div>`,
+    confirm: `<div class="stack"><p>One more Face ID check to finish.</p>
+      ${err ? `<p class="error">${esc(err)}</p>` : ''}<button class="btn primary facebtn" data-act="face-confirm">${FACE_ICON} Confirm with Face ID</button></div>`,
+  }[step];
+  openSheet('Face ID', body);
+  const f = document.getElementById('face-pass');
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    f.querySelector('button').disabled = true;
+    const secret = await V.stretch(VAULT.name, f.p.value);
+    const check = await V.fromSecret(secret);
+    if (check.id !== VAULT.id) return faceStep('pass', 'That passphrase doesn’t match this vault.');
+    VAULT.secret = secret;
+    faceStep('create');
+  };
+}
+async function finishFace(out) {
+  const mode = await V.faceFinish({ vault: VAULT, credId: S.faceCred.credId, prfSalt: S.faceCred.prfSalt, out });
+  S.faceCred = null;
+  closeSheet();
+  renderNow();
+  toast(mode === 'strong' ? 'Face ID is on 🙂' : 'Face ID is on (basic mode)');
+}
+function faceErr(e) {
+  if (e && e.name === 'NotAllowedError') return 'Face ID was cancelled or timed out. Try again.';
+  if (e && e.name === 'SecurityError') return 'Face ID only works on the real app address.';
+  return (e && e.message) || 'Face ID didn’t work.';
 }
 
 // Trips made before vaults existed (open storage): offer to move them in, then delete the open copies
@@ -601,6 +678,7 @@ function viewTrips() {
         · <button data-act="names-edit">edit names</button>
       </p>
       <p class="whoami">🔐 Vault <b>${esc((VAULT && VAULT.name) || '')}</b> · end-to-end encrypted · <button data-act="vault-lock">lock</button></p>
+      <p class="whoami">${V.faceInfo() ? `🙂 Face ID is on · <button data-act="face-off">turn off</button>` : V.faceSupported() ? `<button data-act="face-offer">🙂 Unlock with Face ID</button>` : ''}</p>
     </div>`;
 }
 
@@ -1425,9 +1503,39 @@ const ACT = {
     closeSheet();
     removeMany([d.id], 'Photo', () => dropPhoto(d.id));
   },
+  'face-unlock': async (d) => {
+    try {
+      const v = await V.faceUnlock();
+      await openSpace(v);
+    } catch (e) {
+      renderFaceGate(false, d.auto && e && e.name === 'NotAllowedError' ? '' : faceErr(e));
+    }
+  },
+  'use-pass': () => renderVaultGate(),
+  'face-skip': () => { try { localStorage.setItem('tt_face_skip', '1'); } catch { /* ignore */ } closeSheet(); toast('You can turn on Face ID later at the bottom of the trips list'); },
+  'face-offer': () => { try { localStorage.removeItem('tt_face_skip'); } catch { /* ignore */ } faceStep(VAULT && VAULT.secret ? 'create' : 'pass'); },
+  'face-setup': () => (VAULT && VAULT.secret ? ACT['face-create']() : faceStep('pass')),
+  'face-create': async () => {
+    try {
+      S.faceCred = await V.faceCreate(`Trips · ${VAULT.name}`);
+      if (S.faceCred.out) return finishFace(S.faceCred.out);
+      faceStep('confirm');
+    } catch (e) { faceStep('create', faceErr(e)); }
+  },
+  'face-confirm': async () => {
+    try { await finishFace(await V.faceAssert(S.faceCred.credId, S.faceCred.prfSalt)); }
+    catch (e) { faceStep('confirm', faceErr(e)); }
+  },
+  'face-off': async () => {
+    if (!confirm('Turn off Face ID? This phone will stay unlocked instead.')) return;
+    await V.faceOff();
+    if (VAULT) await V.rememberVault({ id: VAULT.id, key: VAULT.key, name: VAULT.name });
+    renderNow(); toast('Face ID is off');
+  },
   'vault-back': () => { S.newVault = null; renderVaultGate(); },
   'legacy-move': () => moveLegacy(),
   'vault-lock': async () => {
+    if (V.faceInfo()) { location.reload(); return; }
     if (!confirm('Lock the vault on this phone? You’ll need the name and passphrase again.')) return;
     await V.forgetVault();
     if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } S.unsub = null; }
