@@ -32,31 +32,37 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
     }
 
-    // Twofold Trips: open access (no login), by choice. Twofold's money data above stays locked.
-    // One small record per trip/day/to-do/place/plan item/photo/message, merged field by field.
-    function okTrip(d) {
-      return d.keys().size() <= 30
-        && d.kind is string && d.kind.size() < 20
-        && (!('link' in d) || (d.link is string && d.link.size() < 2000))
-        && (!('info' in d) || (d.info is string && d.info.size() < 20000))
-        && (!('notes' in d) || (d.notes is string && d.notes.size() < 20000))
-        && (!('text' in d) || (d.text is string && d.text.size() < 5000))
-        && (!('title' in d) || (d.title is string && d.title.size() < 500));
+    // Twofold Trips vaults: no accounts. Each vault's ID and key come from its name + passphrase
+    // on the phone; the ID can't be guessed and every value is encrypted before upload.
+    match /vaults/{vault} {
+      allow get: if vault.size() >= 32;
+      allow list: if false;
+      allow create: if vault.size() >= 32
+        && request.resource.data.keys().hasOnly(['v', 'check', 'createdAt'])
+        && request.resource.data.check is string;
+      allow update, delete: if false;
+
+      match /items/{id} {
+        allow read, delete: if exists(/databases/$(database)/documents/vaults/$(vault));
+        allow create, update: if exists(/databases/$(database)/documents/vaults/$(vault))
+          && request.resource.data.keys().size() <= 40;
+      }
+      match /photos/{id} {
+        allow read, delete: if exists(/databases/$(database)/documents/vaults/$(vault));
+        allow create, update: if exists(/databases/$(database)/documents/vaults/$(vault))
+          && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
+          && request.resource.data.ct is string
+          && request.resource.data.ct.size() < 1000000;
+      }
     }
+
+    // Trips from before vaults (open): read + delete only, so they can be moved into a vault
     match /tripData/{id} {
       allow read, delete: if true;
-      allow create, update: if okTrip(request.resource.data);
     }
-
     match /openTripPhotos/{id} {
       allow read, delete: if true;
-      allow create, update: if request.resource.data.keys().hasOnly(['b64', 'updatedAt'])
-        && request.resource.data.b64 is string
-        && request.resource.data.b64.size() < 1000000
-        && request.resource.data.updatedAt is int;
     }
-
-    // Earlier planner format: read + delete only, so the app can move old trips over
     match /openTrips/{id} {
       allow read, delete: if true;
     }

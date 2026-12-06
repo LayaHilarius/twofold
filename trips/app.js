@@ -5,14 +5,17 @@
 import { FIREBASE_CONFIG } from '../js/config.js';
 import { LocalStore, FirebaseStore } from '../js/store.js';
 import { parseItinerary, splitTime } from './parse.js';
+import * as V from './vault.js';
+import { encryptBytes, decryptBytes } from '../js/crypto.js';
 
 const S = {
   store: null, recs: new Map(), unsub: null, view: 'boot', loaded: false,
   photoURL: new Map(), pendingImport: null, pendingRender: false, flash: new Set(),
   showHeadsup: new Set(), lastPresence: 0, undo: null, dragging: false, offline: {}, offlineBusy: false,
 };
-let D = null;   // tripData collection (all records)
-let PH = null;  // openTripPhotos collection (image bytes)
+let D = null;   // this vault's items (every value encrypted)
+let PH = null;  // this vault's photos (encrypted bytes)
+let VAULT = null; // { id, key, name } once unlocked
 
 const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet');
@@ -174,8 +177,18 @@ function patch(id, fields, opts = {}) {
   delete stamp.id;
   S.recs.set(id, deepMerge(S.recs.get(id) || { id }, stamp));
   if (!opts.quiet) render();
-  D.patch(id, stamp).catch(syncError);
+  writeEnc(id, stamp);
   return S.recs.get(id);
+}
+// Encrypt then send, strictly in order (so a later edit never lands before an earlier one)
+let writeQ = Promise.resolve();
+function writeEnc(id, fields) {
+  const v = VAULT;
+  writeQ = writeQ.then(async () => {
+    if (!v || v !== VAULT) return;
+    const enc = await V.encFields(v.key, fields);
+    D.patch(id, enc).catch(syncError);
+  }).catch(() => {});
 }
 function create(kind, fields, opts) {
   const { id: given, ...rest } = fields;
@@ -198,11 +211,26 @@ function syncError(e) {
   toast(`Couldn’t sync: ${(e && (e.code || e.message)) || e}`);
 }
 
-// Snapshot from the server/cache: everything, every time.
-function onRaw(raw) {
-  const prev = S.recs;
+// Snapshot from the server/cache: everything, every time. Decrypt what changed.
+const decCache = new Map();
+let rawSeq = 0;
+async function onRaw(raw) {
+  const seq = ++rawSeq;
+  const v = VAULT;
   const next = new Map();
-  for (const r of raw) next.set(r.id, { ...r });
+  for (const r of raw) {
+    const c = decCache.get(r.id);
+    if (c && c.updatedAt === r.updatedAt && c.n === Object.keys(r).length) { next.set(r.id, c.obj); continue; }
+    try {
+      const obj = await V.decFields(v.key, r);
+      obj.id = r.id;
+      decCache.set(r.id, { updatedAt: r.updatedAt, n: Object.keys(r).length, obj });
+      next.set(r.id, obj);
+    } catch { /* not readable with this key */ }
+    if (v !== VAULT) return;
+  }
+  if (seq !== rawSeq || v !== VAULT) return;
+  const prev = S.recs;
   if (S.loaded) {
     const mine = me();
     const changes = [];
@@ -247,51 +275,143 @@ async function boot() {
   try { await S.store.init(); } catch {
     return gateMsg('Couldn’t load. Check your internet and try again.', false, true);
   }
-  D = S.store.col('tripData');
-  PH = S.store.col('openTripPhotos');
-  S.view = 'main';
-  render();
-  S.unsub = D.subscribe(onRaw, syncError);
-  migrateOld();
+  const saved = await V.loadVault();
+  if (saved && saved.id && saved.key) await openSpace(saved);
+  else renderVaultGate();
   setInterval(() => pingPresence(), 25000);
   setInterval(checkAlarms, 30000);
   setTimeout(checkAlarms, 3000);
   // refresh "edited 2m ago" and presence without interrupting typing
-  setInterval(() => { if (S.view === 'main' && !$sheet.classList.contains('open')) render(); }, 30000);
+  setInterval(() => { if (S.view === 'main' && !$sheet.classList.contains('open') && document.querySelector('.kt-cd, .edited, .presence-mini, .presence-line, .bubble span')) render(); }, 60000);
 }
 
-// One-time move from the earlier planner format (one JSON blob per day)
-function migrateOld() {
-  const old = S.store.col('openTrips');
-  let done = false;
-  let stop = null;
-  stop = old.subscribe((list) => {
-    if (done) return;
-    done = true;
-    setTimeout(() => { try { if (stop) stop(); } catch { /* ignore */ } }, 0);
-    if (!list.length) return;
-    let moved = 0;
-    for (const r of list) {
-      let o; try { o = JSON.parse(r.data); } catch { continue; }
-      const id = r.id;
-      const q = { quiet: true };
-      if (o.kind === 'names' || id === 'names') { if (!S.recs.has('names')) patch('names', { kind: 'names', a: o.a || 'Me', b: o.b || 'Partner' }, q); }
-      else if (o.kind === 'trip') { patch(id, { kind: 'trip', name: o.name || '', destination: o.destination || '', start: o.start || '', emoji: o.emoji || '🧳', info: o.info || '', createdAt: o.updatedAt || Date.now() }, q); moved++; }
-      else if (o.kind === 'day') {
-        const look = {}; (o.look || []).forEach((k) => { look[k] = true; });
-        const outf = o.outfits || {};
-        patch(id, { kind: 'day', tripId: o.tripId, order: o.order ?? 0, title: o.title || '', stay: o.stay || '', headsup: o.headsup || '', notes: o.notes || '', look, noteA: (outf.a || {}).note || '', noteB: (outf.b || {}).note || '' }, q);
-        const base = { tripId: o.tripId, dayId: id };
-        (o.plan || []).forEach((x, i) => patch(x.id || newId(), { kind: 'plan', ...base, order: i, time: x.time || '', text: x.text || '' }, q));
-        (o.places || []).forEach((x, i) => patch(x.id || newId(), { kind: 'place', ...base, order: i, name: x.name || '', note: x.note || '', done: !!x.done }, q));
-        (o.todos || []).forEach((x, i) => patch(x.id || newId(), { kind: 'todo', ...base, order: i, text: x.text || '', done: !!x.done, assignee: '' }, q));
-        ['a', 'b'].forEach((w) => ((outf[w] || {}).photos || []).forEach((p, i) => patch(p.id, { kind: 'photo', ...base, who: w, order: i, reactions: {} }, q)));
-      }
+async function openSpace(v) {
+  if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } S.unsub = null; }
+  VAULT = v;
+  D = S.store.col(`vaults/${v.id}/items`);
+  PH = S.store.col(`vaults/${v.id}/photos`);
+  S.recs = new Map(); S.loaded = false; decCache.clear();
+  S.view = 'main';
+  renderNow();
+  S.unsub = D.subscribe(onRaw, syncError);
+  setTimeout(offerLegacyMove, 1500);
+}
+
+function renderVaultGate(err = '') {
+  gate(`
+    <h1>Our trip vault</h1>
+    <p class="muted center">A private, encrypted space for the two of you. Use the same vault name and passphrase on both phones.</p>
+    <form class="stack" id="vault-form" autocomplete="off">
+      <input class="input" name="vname" placeholder="Vault name (e.g. laya-and-arjun)" required autocapitalize="none" autocorrect="off" spellcheck="false">
+      <input class="input" name="vpass" type="password" placeholder="Passphrase (10+ characters)" minlength="10" required autocomplete="current-password">
+      <label class="check"><input type="checkbox" name="remember" checked> Keep unlocked on this phone</label>
+      ${err ? `<p class="error">${esc(err)}</p>` : ''}
+      <button class="btn primary" type="submit">Open vault</button>
+    </form>
+    <p class="hint center">New here? Enter a new name and passphrase and we’ll create the vault. Share them only with your partner. If you both forget the passphrase, nobody can recover the trips.</p>`);
+  const f = document.getElementById('vault-form');
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const name = f.vname.value.trim(), pass = f.vpass.value, remember = f.remember.checked;
+    if (V.normName(name).length < 3) return renderVaultGate('Use a vault name of at least 3 characters.');
+    gateMsg('Opening the vault…', true);
+    let v;
+    try { v = await V.deriveVault(name, pass); } catch { return renderVaultGate('This phone couldn’t open the vault.'); }
+    const meta = S.store.col('vaults');
+    let doc = null;
+    try { doc = await meta.get(v.id); } catch (er) {
+      if (er && er.code === 'permission-denied') return renderRulesNeeded();
+      return renderVaultGate('Couldn’t reach the vault. Check your internet.');
     }
-    list.forEach((r) => old.remove(r.id).catch(() => {}));
-    render();
-    if (moved) toast(`Moved ${moved} trip${moved === 1 ? '' : 's'} to live editing`);
+    if (doc) {
+      if (!(await V.verifyCheck(v.key, doc.check))) return renderVaultGate('That name and passphrase don’t match.');
+      const full = { ...v, name };
+      if (remember) await V.rememberVault(full);
+      await openSpace(full);
+      return;
+    }
+    // New vault
+    S.newVault = { ...v, name, remember };
+    gate(`
+      <h1>Create “${esc(name)}”?</h1>
+      <p class="muted center">There’s no vault with this name and passphrase yet. If your partner already made one, go back and check the spelling.</p>
+      <form class="stack" id="vault-new">
+        <div class="row2"><input class="input" name="a" placeholder="Your name" required maxlength="20"><input class="input" name="b" placeholder="Partner’s name" required maxlength="20"></div>
+        <button class="btn primary" type="submit">Create our vault</button>
+      </form>
+      <button class="btn link" data-act="vault-back">‹ Back</button>`);
+    document.getElementById('vault-new').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fn = ev.target;
+      const nv = S.newVault; S.newVault = null;
+      gateMsg('Creating your vault…', true);
+      try {
+        await meta.put({ id: nv.id, v: 1, check: await V.encryptCheck(nv.key), createdAt: Date.now() });
+      } catch (er) {
+        if (er && er.code === 'permission-denied') return renderRulesNeeded();
+        return renderVaultGate('Couldn’t create the vault. Check your internet.');
+      }
+      const full = { id: nv.id, key: nv.key, name: nv.name };
+      if (nv.remember) await V.rememberVault(full);
+      setMe('a');
+      await openSpace(full);
+      patch('names', { kind: 'names', a: fn.a.value.trim(), b: fn.b.value.trim() });
+      toast('Vault created. Share the name and passphrase with your partner.');
+    };
+  };
+}
+
+// Trips made before vaults existed (open storage): offer to move them in, then delete the open copies
+function offerLegacyMove() {
+  let seen = false;
+  try { seen = !!localStorage.getItem('tt_me'); } catch { /* ignore */ }
+  if (!seen || !VAULT) return;
+  const old = S.store.col('tripData');
+  let done = false, stop = null;
+  stop = old.subscribe((list) => {
+    if (done) return; done = true;
+    setTimeout(() => { try { if (stop) stop(); } catch { /* ignore */ } }, 0);
+    const tripsOld = list.filter((r) => r.kind === 'trip');
+    if (!tripsOld.length) return;
+    S.legacy = list;
+    openSheet('Move trips into your vault', `
+      <div class="stack">
+        <p>These trips were made before the vault and are still open to anyone with the link:</p>
+        <p><b>${tripsOld.map((t) => `${esc(t.emoji || '🧳')} ${esc(t.name || 'Trip')}`).join('<br>')}</b></p>
+        <button class="btn primary" data-act="legacy-move">Move them into this vault</button>
+        <button class="btn link" data-act="close-sheet">Not ours, leave them</button>
+      </div>`);
   }, () => { done = true; });
+}
+async function moveLegacy() {
+  const list = S.legacy || []; S.legacy = null;
+  closeSheet();
+  const oldD = S.store.col('tripData'), oldPH = S.store.col('openTripPhotos');
+  let n = 0;
+  toast('Moving into the vault…');
+  for (const r of list) {
+    if (r.kind === 'presence') { oldD.remove(r.id).catch(() => {}); continue; }
+    const { id, ...rest } = r;
+    if (r.kind === 'photo') {
+      try {
+        const ph = await oldPH.get(id);
+        if (ph && ph.b64) {
+          const bytes = b64ToBytes(ph.b64);
+          const enc = await encryptBytes(VAULT.key, bytes, id);
+          await PH.put({ id, ...enc, updatedAt: Date.now() });
+          idbPut(id, bytes);
+          oldPH.remove(id).catch(() => {});
+        }
+      } catch { /* keep going */ }
+    }
+    if (id === 'names' && S.recs.has('names')) { oldD.remove(id).catch(() => {}); continue; }
+    S.recs.set(id, { id, ...rest });
+    writeEnc(id, rest);
+    oldD.remove(id).catch(() => {});
+    if (r.kind === 'trip') n++;
+  }
+  renderNow();
+  toast(`Moved ${n} trip${n === 1 ? '' : 's'} into your vault 🔐`);
 }
 
 /* ---------- presence ---------- */
@@ -302,7 +422,7 @@ function pingPresence(force) {
   const now = Date.now();
   if (!force && now - S.lastPresence < 20000) return;
   S.lastPresence = now;
-  D.patch(`presence-${w}`, { kind: 'presence', who: w, tripId: tripId || '', page: page || 0, at: now, by: w, updatedAt: now }).catch(() => {});
+  writeEnc(`presence-${w}`, { kind: 'presence', who: w, tripId: tripId || '', page: page || 0, at: now, by: w, updatedAt: now });
 }
 function partnerHere() {
   const w = me();
@@ -364,13 +484,36 @@ function isEditing() {
 function render() {
   if (S.view !== 'main') return;
   if (isEditing() || S.dragging) { S.pendingRender = true; return; }
+  const sinceScroll = Date.now() - (S.lastScroll || 0);
+  if (sinceScroll < 700) {
+    S.pendingRender = true;
+    clearTimeout(S.renderTimer);
+    S.renderTimer = setTimeout(render, 750 - sinceScroll);
+    return;
+  }
   renderNow();
 }
+window.addEventListener('scroll', () => { S.lastScroll = Date.now(); }, { passive: true });
+document.addEventListener('touchmove', () => { S.lastScroll = Date.now(); }, { passive: true });
 document.addEventListener('focusout', () => setTimeout(() => { if (S.pendingRender && !isEditing() && !S.dragging) renderNow(); }, 60));
 
 function renderNow() {
   if (S.view !== 'main') return;
   S.pendingRender = false;
+  clearTimeout(S.renderTimer);
+  const key = location.hash;
+  const keepY = key === S.lastRouteKey ? window.scrollY : null;
+  S.lastRouteKey = key;
+  const doc = document.documentElement;
+  // hold the page height while redrawing so the phone doesn't clamp the scroll position
+  if (keepY != null) doc.style.minHeight = `${doc.scrollHeight}px`;
+  renderInner();
+  if (keepY != null) {
+    window.scrollTo(0, keepY);
+    requestAnimationFrame(() => { doc.style.minHeight = ''; if (Math.abs(window.scrollY - keepY) > 2) window.scrollTo(0, keepY); });
+  }
+}
+function renderInner() {
   if (!S.loaded) { $app.innerHTML = '<div class="gate"><div class="spinner"></div></div>'; return; }
   const { tripId, page } = route();
   const trip = tripId && S.recs.get(tripId);
@@ -382,9 +525,15 @@ function renderNow() {
       ${topbar(trip, days, pg)}
       <main id="view" class="page">${pg === 0 ? viewOverview(trip, days) : viewDay(trip, days[pg - 1], pg, days.length)}</main>
     </div>`;
-  const chip = document.querySelector('.chips .on');
-  if (chip) chip.scrollIntoView({ inline: 'center', block: 'nearest' });
+  centerChip();
   finish();
+}
+// Scroll only the day-tabs strip sideways (never the page)
+function centerChip() {
+  const strip = document.querySelector('.chips');
+  const chip = strip && strip.querySelector('.on');
+  if (!chip) return;
+  strip.scrollLeft = chip.offsetLeft - (strip.clientWidth - chip.offsetWidth) / 2;
 }
 function finish() {
   document.querySelectorAll('textarea.auto').forEach(autosize);
@@ -451,6 +600,7 @@ function viewTrips() {
         ${w ? `On this phone: ${avatar(w)} <b>${esc(nameOf(w))}</b> · <button data-act="ask-who">switch</button>` : '<button data-act="ask-who">Tell us who you are</button>'}
         · <button data-act="names-edit">edit names</button>
       </p>
+      <p class="whoami">🔐 Vault <b>${esc((VAULT && VAULT.name) || '')}</b> · end-to-end encrypted · <button data-act="vault-lock">lock</button></p>
     </div>`;
 }
 
@@ -1001,7 +1151,7 @@ async function uploadPhotos(dayId, who, files, shotId = '') {
     try {
       const bytes = await compress(f);
       const pid = newId();
-      await PH.put({ id: pid, b64: bytesToB64(bytes), updatedAt: Date.now() });
+      await PH.put({ id: pid, ...(await encryptBytes(VAULT.key, bytes, pid)), updatedAt: Date.now() });
       S.photoURL.set(pid, URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })));
       idbPut(pid, bytes);
       create('photo', { id: pid, tripId: day.tripId, dayId, who: shotId ? '' : who, shotId, order: order++, reactions: {} });
@@ -1023,9 +1173,8 @@ async function photoURL(pid) {
   if (S.photoURL.has(pid)) return S.photoURL.get(pid);
   let bytes = await idbGet(pid);
   if (!bytes) {
-    const rec = await PH.get(pid);
-    if (!rec || !rec.b64) return null;
-    bytes = b64ToBytes(rec.b64);
+    bytes = await fetchPhoto(pid);
+    if (!bytes) return null;
     idbPut(pid, bytes);
   }
   const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
@@ -1034,6 +1183,11 @@ async function photoURL(pid) {
 }
 
 // Download every photo of a trip onto this phone (runs quietly when online)
+async function fetchPhoto(pid) {
+  const rec = await PH.get(pid);
+  if (!rec || !rec.ct) return null;
+  return decryptBytes(VAULT.key, rec, pid);
+}
 async function saveTripOffline(tripId, loud) {
   if (S.offlineBusy) return;
   const ids = all('photo').filter((p) => p.tripId === tripId).map((p) => p.id);
@@ -1042,8 +1196,8 @@ async function saveTripOffline(tripId, loud) {
   for (const id of ids) {
     if (await idbHas(id)) { have++; continue; }
     try {
-      const rec = await PH.get(id);
-      if (rec && rec.b64) { await idbPut(id, b64ToBytes(rec.b64)); have++; } else failed++;
+      const bytes = await fetchPhoto(id);
+      if (bytes) { await idbPut(id, bytes); have++; } else failed++;
     } catch { failed++; }
     if (loud) toast(`Saving photos for offline… ${have}/${ids.length}`);
   }
@@ -1246,7 +1400,7 @@ const ACT = {
   undo: () => {
     const items = S.undo; S.undo = null;
     $toast.classList.remove('show');
-    (items || []).forEach((r) => { const { id, ...rest } = r; S.recs.set(id, r); D.patch(id, rest).catch(syncError); });
+    (items || []).forEach((r) => { const { id, ...rest } = r; S.recs.set(id, r); writeEnc(id, rest); });
     renderNow();
     toast('Restored');
   },
@@ -1270,6 +1424,15 @@ const ACT = {
   'photo-del': (d) => {
     closeSheet();
     removeMany([d.id], 'Photo', () => dropPhoto(d.id));
+  },
+  'vault-back': () => { S.newVault = null; renderVaultGate(); },
+  'legacy-move': () => moveLegacy(),
+  'vault-lock': async () => {
+    if (!confirm('Lock the vault on this phone? You’ll need the name and passphrase again.')) return;
+    await V.forgetVault();
+    if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } S.unsub = null; }
+    VAULT = null; S.recs = new Map(); S.loaded = false; decCache.clear();
+    renderVaultGate();
   },
   'time-clear': (d) => { const r = S.recs.get(d.id); if (r) { patch(r.id, { time: '', alarm: 0 }); toast('Time cleared'); } },
   alarm: (d) => alarmSheet(d.id),
@@ -1340,7 +1503,7 @@ document.addEventListener('touchend', (e) => {
   const dx = e.changedTouches[0].clientX - touch.x, dy = e.changedTouches[0].clientY - touch.y;
   const quick = Date.now() - touch.t < 600;
   touch = null;
-  if (!quick || Math.abs(dx) < 70 || Math.abs(dy) > 50) return;
+  if (!quick || Math.abs(dx) < 90 || Math.abs(dx) < Math.abs(dy) * 2.5) return;
   const { tripId, page } = route();
   if (!tripId) return;
   const n = daysOf(tripId).length;
