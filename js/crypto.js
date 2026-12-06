@@ -42,6 +42,21 @@ export async function deriveKey(passphrase, saltB64, iterations = ITERATIONS) {
   );
 }
 
+// Same key as deriveKey, but as raw bytes — used only once, to wrap it for Face ID.
+export async function deriveRaw(passphrase, saltB64, iterations = ITERATIONS) {
+  const base = await crypto.subtle.importKey(
+    'raw', enc.encode(passphrase.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: fromB64(saltB64), iterations, hash: 'SHA-256' }, base, 256
+  );
+  return new Uint8Array(bits);
+}
+
+export function importRaw(raw) {
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
 // `bindTo` is authenticated (not secret) data, e.g. the record id,
 // so a ciphertext can't be copied onto a different record.
 export async function encryptJSON(key, obj, bindTo) {

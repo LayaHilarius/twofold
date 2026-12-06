@@ -1,6 +1,7 @@
 import { FIREBASE_CONFIG } from './config.js';
 import { LocalStore, FirebaseStore } from './store.js';
 import * as C from './crypto.js';
+import * as F from './faceid.js';
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
@@ -150,6 +151,7 @@ async function afterAuth() {
   }
   S.meta = meta;
   if (!meta) return renderVaultCreate();
+  if (F.faceInfo()) return renderVaultUnlock('', true);
   const k = await C.loadRememberedKey();
   if (k && await C.checkVerifier(k, meta.verifier)) { S.remembered = true; return openVault(k); }
   renderVaultUnlock();
@@ -178,8 +180,10 @@ function lock() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { S.hiddenAt = Date.now(); return; }
-  // Auto-lock after 3 minutes in the background unless the key is remembered on this device
-  if (S.key && !S.remembered && S.hiddenAt && Date.now() - S.hiddenAt > 3 * 60 * 1000) lock();
+  // Auto-lock after time in the background (1 min with Face ID, 3 min with passphrase)
+  // unless the key is remembered on this device.
+  const limit = F.faceInfo() ? 60 * 1000 : 3 * 60 * 1000;
+  if (S.key && !S.remembered && S.hiddenAt && Date.now() - S.hiddenAt > limit) lock();
 });
 
 /* ------------------------------------------------------------------ */
@@ -277,21 +281,29 @@ function renderVaultCreate(err = '') {
   };
 }
 
-function renderVaultUnlock(err = '') {
+const FACE_ICON = `<svg viewBox="0 0 24 24" class="faceicon" aria-hidden="true"><path d="M7 3H5a2 2 0 0 0-2 2v2M17 3h2a2 2 0 0 1 2 2v2M7 21H5a2 2 0 0 1-2-2v-2M17 21h2a2 2 0 0 0 2-2v-2M9 9v1.5M15 9v1.5M12 9v4.5h-1M9 16.5c1.8 1.4 4.2 1.4 6 0"/></svg>`;
+
+function renderVaultUnlock(err = '', tryFace = false) {
+  const face = !!F.faceInfo();
   gate(`
     <h1>Unlock</h1>
-    <p class="muted center">Enter your shared vault passphrase.</p>
-    <form class="stack" id="unlock-form">
-      <input class="input" name="p" type="password" placeholder="Vault passphrase" required autocomplete="current-password" autofocus>
-      <label class="check"><input type="checkbox" name="remember" checked> Keep unlocked on this iPhone</label>
+    ${face ? `
+      <button class="btn primary facebtn" data-act="face-unlock">${FACE_ICON} Unlock with Face ID</button>
       ${err ? `<p class="error">${esc(err)}</p>` : ''}
-      <button class="btn primary" type="submit">Unlock</button>
+      <details class="fallback"><summary>Use passphrase instead</summary>` : '<p class="muted center">Enter your shared vault passphrase.</p>'}
+    <form class="stack" id="unlock-form">
+      <input class="input" name="p" type="password" placeholder="Vault passphrase" required autocomplete="current-password" ${face ? '' : 'autofocus'}>
+      ${face ? '' : '<label class="check"><input type="checkbox" name="remember" checked> Keep unlocked on this iPhone</label>'}
+      ${err && !face ? `<p class="error">${esc(err)}</p>` : ''}
+      <button class="btn ${face ? '' : 'primary'}" type="submit">Unlock</button>
     </form>
+    ${face ? '</details>' : ''}
     ${S.store && S.store.mode === 'firebase' ? '<button class="btn link small" data-act="signout">Sign out</button>' : ''}`);
+  if (face && tryFace) setTimeout(() => ACT['face-unlock']({ auto: '1' }), 250);
   const f = document.getElementById('unlock-form');
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const p = f.p.value, remember = f.remember.checked;
+    const p = f.p.value, remember = f.remember ? f.remember.checked : false;
     renderBoot('Unlocking…');
     const key = await C.deriveKey(p, S.meta.salt, S.meta.iterations || C.ITERATIONS);
     if (!(await C.checkVerifier(key, S.meta.verifier))) return renderVaultUnlock('That passphrase doesn’t match.');
@@ -898,9 +910,10 @@ function settingsSheet() {
     <div class="card info">
       <p>🔒 End-to-end encrypted (AES-256-GCM). ${fb ? 'Firebase only stores scrambled data.' : 'Single-device mode: data stays on this phone.'}</p>
       ${fb ? `<p class="small muted">Signed in as ${esc(S.user && S.user.email)}</p><p class="small muted">User ID: <span class="mono">${esc(S.user && S.user.uid)}</span></p>` : ''}
-      <p class="small muted">${S.remembered ? 'Stays unlocked on this iPhone.' : 'Locks after 3 minutes in the background.'}</p>
+      <p class="small muted">${F.faceInfo() ? 'Face ID unlock is on. Locks after 1 minute in the background.' : S.remembered ? 'Stays unlocked on this iPhone.' : 'Locks after 3 minutes in the background.'}</p>
     </div>
     <div class="stack">
+      ${faceSettingsHTML()}
       <button class="btn" data-act="lock">Lock now${S.remembered ? ' & forget on this device' : ''}</button>
       ${fb ? '<button class="btn" data-act="signout">Sign out</button>' : ''}
     </div>
@@ -919,6 +932,67 @@ function settingsSheet() {
     closeSheet(); toast('Saved');
   };
   document.getElementById('import-file').onchange = (e) => importBackup(e.target.files[0]);
+}
+
+function faceSettingsHTML() {
+  const fi = F.faceInfo();
+  if (fi) {
+    return `<p class="small muted">${FACE_ICON.replace('class="faceicon"', 'class="faceicon sm"')} Face ID: ${fi.mode === 'strong' ? 'on (key sealed by Face ID)' : 'on (basic)'}</p>
+      <button class="btn" data-act="face-off">Turn off Face ID</button>`;
+  }
+  if (!F.faceSupported()) return '<p class="small muted">Face ID unlock needs iOS 16 or later.</p>';
+  return `<button class="btn primary" data-act="face-on">${FACE_ICON} Turn on Face ID unlock</button>`;
+}
+
+// Face ID setup: 1) confirm passphrase  2) create passkey (tap)  3) confirm (tap, only if needed)
+function faceSetupSheet(step = 'pass', err = '') {
+  const label = (S.user && S.user.email) || settings().names.a;
+  if (step === 'pass') {
+    openSheet('Face ID unlock', `
+      <form id="face-form" class="stack">
+        <p class="muted">Enter the vault passphrase once to link it to Face ID on this iPhone.</p>
+        <input class="input" name="p" type="password" placeholder="Vault passphrase" required autocomplete="current-password">
+        ${err ? `<p class="error">${esc(err)}</p>` : ''}
+        <button class="btn primary" type="submit">Continue</button>
+      </form>`);
+    const f = document.getElementById('face-form');
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      f.querySelector('button').disabled = true;
+      const iters = S.meta.iterations || C.ITERATIONS;
+      const raw = await C.deriveRaw(f.p.value, S.meta.salt, iters);
+      const key = await C.importRaw(raw);
+      if (!(await C.checkVerifier(key, S.meta.verifier))) return faceSetupSheet('pass', 'That passphrase doesn’t match.');
+      S.faceSetup = { raw, key, label };
+      faceSetupSheet('create');
+    };
+    return;
+  }
+  const msg = step === 'create'
+    ? 'Tap below and look at your iPhone. It saves a passkey for Twofold in your iCloud Keychain.'
+    : 'One more Face ID check to finish linking.';
+  openSheet('Face ID unlock', `
+    <div class="stack">
+      <p class="muted">${msg}</p>
+      ${err ? `<p class="error">${esc(err)}</p>` : ''}
+      <button class="btn primary facebtn" data-act="${step === 'create' ? 'face-create' : 'face-confirm'}">${FACE_ICON} ${step === 'create' ? 'Set up Face ID' : 'Confirm with Face ID'}</button>
+    </div>`);
+}
+
+async function finishFace(out) {
+  const s = S.faceSetup;
+  const mode = await F.finishSetup({ raw: s.raw, key: s.key, credId: s.credId, prfSalt: s.prfSalt, out });
+  S.faceSetup = null;
+  S.remembered = false;
+  closeSheet();
+  toast(mode === 'strong' ? 'Face ID unlock is on' : 'Face ID unlock is on (basic mode)');
+}
+
+function faceError(e) {
+  if (e && e.name === 'NotAllowedError') return 'Face ID was cancelled or timed out. Try again.';
+  if (e && e.name === 'InvalidStateError') return 'A Twofold passkey already exists. Try again.';
+  if (e && e.name === 'SecurityError') return 'Face ID only works on the real app address (https).';
+  return (e && e.message) || 'Face ID didn’t work.';
 }
 
 async function exportBackup() {
@@ -962,7 +1036,7 @@ const ACT = {
     try { await S.store.resetPassword(email.trim()); toast('Reset link sent if the account exists'); } catch (e) { toast(authError(e)); }
   },
   'copy-uid': async () => { try { await navigator.clipboard.writeText(S.user.uid); toast('Copied'); } catch { toast('Select and copy it manually'); } },
-  signout: async () => { await C.forgetKey(); S.remembered = false; clearSession(); await S.store.signOut(); },
+  signout: async () => { await F.disableFace(); await C.forgetKey(); S.remembered = false; clearSession(); await S.store.signOut(); },
   lock: async () => { if (S.remembered) { await C.forgetKey(); S.remembered = false; } lock(); },
   tab: (d) => { S.tab = d.tab; if (d.tab !== 'trips') S.tripId = null; renderMain(); window.scrollTo(0, 0); },
   month: (d) => { S.month = shiftMonth(S.month, Number(d.by)); renderMain(); },
@@ -996,6 +1070,37 @@ const ACT = {
     save({ ...t, plan: (t.plan || []).filter((p) => p.id !== d.pid) });
   },
   export: () => exportBackup(),
+  'face-on': () => faceSetupSheet('pass'),
+  'face-create': async () => {
+    const s = S.faceSetup;
+    if (!s) return faceSetupSheet('pass');
+    try {
+      const { credId, prfSalt, out } = await F.createCredential(s.label);
+      Object.assign(s, { credId, prfSalt });
+      if (out) return finishFace(out);
+      faceSetupSheet('confirm');
+    } catch (e) { faceSetupSheet('create', faceError(e)); }
+  },
+  'face-confirm': async () => {
+    const s = S.faceSetup;
+    if (!s) return faceSetupSheet('pass');
+    try { finishFace(await F.assertFace(s.credId, s.prfSalt)); }
+    catch (e) { faceSetupSheet('confirm', faceError(e)); }
+  },
+  'face-off': async () => {
+    if (!confirm('Turn off Face ID? You’ll unlock with the passphrase again.')) return;
+    await F.disableFace(); S.remembered = false; closeSheet(); toast('Face ID unlock is off');
+  },
+  'face-unlock': async (d) => {
+    try {
+      const key = await F.unlockWithFace();
+      if (!(await C.checkVerifier(key, S.meta.verifier))) throw new Error('Face ID key doesn’t match this vault. Use your passphrase, then set up Face ID again.');
+      S.remembered = false;
+      openVault(key);
+    } catch (e) {
+      if (!d.auto) renderVaultUnlock(faceError(e));
+    }
+  },
 };
 
 document.addEventListener('click', (e) => {

@@ -231,3 +231,12 @@ h4.sec { margin: 22px 0 10px; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* Face ID */
+.faceicon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.faceicon.sm { width: 16px; height: 16px; vertical-align: -3px; }
+.facebtn { width: 100%; padding: 16px 18px; font-size: 17px; }
+.fallback { width: 100%; }
+.fallback summary { text-align: center; color: var(--accent); font-weight: 500; padding: 10px; cursor: pointer; list-style: none; }
+.fallback summary::-webkit-details-marker { display: none; }
+.fallback[open] summary { margin-bottom: 8px; }

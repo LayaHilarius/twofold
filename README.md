@@ -127,7 +127,7 @@ firebase.json             hosting + security headers
 ```
 
 ## Ideas for later
-- Face ID unlock (WebAuthn passkeys with the PRF extension)
+- ~~Face ID unlock~~ done: Settings → Turn on Face ID unlock
 - Recurring expenses (rent, SIPs, subscriptions)
 - CSV export for taxes
 - A native SwiftUI client that reads the same encrypted data, for when you go to the App Store

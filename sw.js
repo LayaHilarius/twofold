@@ -1,10 +1,10 @@
 // Offline support: caches the app shell and the Firebase SDK.
 // Your data is NOT cached here — Firestore keeps its own (encrypted) offline copy.
 // Bump VERSION whenever you deploy changes so phones pick up the new files.
-const VERSION = 'twofold-v1';
+const VERSION = 'twofold-v2';
 const SHELL = [
   './', './index.html', './styles.css', './manifest.webmanifest',
-  './js/app.js', './js/crypto.js', './js/store.js', './js/config.js',
+  './js/app.js', './js/crypto.js', './js/store.js', './js/config.js', './js/faceid.js',
   './icons/icon-192.png', './icons/apple-touch-icon.png',
 ];
 
