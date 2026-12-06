@@ -254,6 +254,8 @@ async function boot() {
   S.unsub = D.subscribe(onRaw, syncError);
   migrateOld();
   setInterval(() => pingPresence(), 25000);
+  setInterval(checkAlarms, 30000);
+  setTimeout(checkAlarms, 3000);
   // refresh "edited 2m ago" and presence without interrupting typing
   setInterval(() => { if (S.view === 'main' && !$sheet.classList.contains('open')) render(); }, 30000);
 }
@@ -386,6 +388,7 @@ function renderNow() {
 }
 function finish() {
   document.querySelectorAll('textarea.auto').forEach(autosize);
+  document.querySelectorAll('input[data-val]').forEach((el) => { el.value = el.dataset.val; });
   const { tripId } = route();
   if (tripId && S.recs.has(tripId) && navigator.onLine && !S.offlineBusy && !(S.offlineDone || (S.offlineDone = new Set())).has(tripId)) {
     S.offlineDone.add(tripId);
@@ -412,6 +415,7 @@ function field(rec, f, { tag = 'input', cls = '', ph = '', type = 'text', rows =
   const v = rec[f] ?? '';
   const attrs = `data-id="${rec.id}" data-f="${f}" placeholder="${esc(ph)}"${enter ? ` data-enter="${enter}"` : ''}`;
   if (tag === 'textarea') return `<textarea class="ed auto ${cls}" ${attrs} rows="${rows}">${esc(v)}</textarea>`;
+  if (type === 'time' || type === 'date') return `<input class="ed ${cls}" ${attrs} type="${type}" data-val="${esc(v)}" autocomplete="off">`;
   return `<input class="ed ${cls}" ${attrs} type="${type}" value="${esc(v)}" autocomplete="off">`;
 }
 
@@ -473,6 +477,101 @@ function topbar(trip, days, pg) {
     </header>`;
 }
 
+function itemDate(r) {
+  if (!r) return '';
+  if (String(r.dayId || '').startsWith('pre:')) return r.date || '';
+  const day = S.recs.get(r.dayId);
+  const trip = day && S.recs.get(day.tripId);
+  if (!day || !trip || !trip.start) return r.date || '';
+  return addDays(trip.start, daysOf(trip.id).findIndex((x) => x.id === day.id));
+}
+function alarmLabel(m) {
+  m = Number(m);
+  if (m >= 1440 && m % 1440 === 0) return `${m / 1440} day${m === 1440 ? '' : 's'} before`;
+  if (m >= 60 && m % 60 === 0) return `${m / 60} hour${m === 60 ? '' : 's'} before`;
+  return `${m} min before`;
+}
+function timeExtras(r) {
+  if (!r.time) return '';
+  return `<button class="tclear" data-act="time-clear" data-id="${r.id}" aria-label="Clear time">× time</button>
+    <button class="alarm ${r.alarm ? 'on' : ''}" data-act="alarm" data-id="${r.id}">🔔 ${r.alarm ? alarmLabel(r.alarm) : 'Alarm'}</button>`;
+}
+function icsEscape(t) { return String(t || '').replace(/\\/g, '\\\\').replace(/;/g, '\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n'); }
+function icsStamp(d) { return `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}${pad2(d.getUTCSeconds())}Z`; }
+function icsLocal(d) { return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}T${pad2(d.getHours())}${pad2(d.getMinutes())}00`; }
+function buildICS(r, when, minutes, tripName) {
+  const end = new Date(when.getTime() + 30 * 60000);
+  return [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Twofold Trips//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${r.id}-${minutes}@twofold-trips`,
+    `DTSTAMP:${icsStamp(new Date())}`,
+    `DTSTART:${icsLocal(when)}`,
+    `DTEND:${icsLocal(end)}`,
+    `SUMMARY:${icsEscape(`⏰ ${r.text || 'Trip reminder'}`)}`,
+    `DESCRIPTION:${icsEscape(`${tripName || 'Trip'} · added from Twofold Trips`)}`,
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEscape(r.text || 'Trip reminder')}`, `TRIGGER:-PT${minutes}M`, 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+}
+function openICS(name, ics) {
+  const file = new File([ics], name, { type: 'text/calendar' });
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 20000);
+}
+function addedHere(id) { try { return JSON.parse(localStorage.getItem('tt_alarms') || '{}')[id]; } catch { return null; } }
+function markAdded(id, minutes) {
+  try { const m = JSON.parse(localStorage.getItem('tt_alarms') || '{}'); m[id] = minutes; localStorage.setItem('tt_alarms', JSON.stringify(m)); } catch { /* ignore */ }
+}
+
+const LEADS = [[10, '10 min'], [30, '30 min'], [60, '1 hour'], [120, '2 hours'], [1440, '1 day']];
+function alarmSheet(id, pick) {
+  const r = S.recs.get(id);
+  if (!r) return;
+  const date = itemDate(r);
+  const minutes = Number(pick || r.alarm || 30);
+  const here = addedHere(id);
+  openSheet('🔔 Alarm', `
+    <div class="stack">
+      <p><b>${esc(r.text || 'Untitled')}</b><br><span class="muted">${date ? fmt(date, { weekday: 'short', day: 'numeric', month: 'short' }) : 'Pick a date below'} · ${esc(fmtTime(r.time))}</span></p>
+      ${date ? '' : `<div class="field"><label class="lbl">Date</label><input class="input" type="date" id="alarm-date"></div>`}
+      <div class="field"><label class="lbl">Ring how long before?</label>
+        <div class="leads">${LEADS.map(([m, l]) => `<button class="lead ${m === minutes ? 'on' : ''}" data-act="alarm-pick" data-id="${id}" data-min="${m}">${l}</button>`).join('')}</div></div>
+      <button class="btn primary" data-act="alarm-set" data-id="${id}" data-min="${minutes}">Add alarm to my Calendar</button>
+      <p class="hint">Your iPhone Calendar rings at ${esc(alarmLabel(minutes))}, even when Twofold is closed. Tap <b>Add</b> on the next screen. Each of you adds it on your own phone.</p>
+      ${here ? `<p class="small pos">✓ Added on this phone (${esc(alarmLabel(here))})</p>` : ''}
+      ${r.alarm ? `<button class="btn link danger" data-act="alarm-off" data-id="${id}">Remove alarm</button>` : ''}
+    </div>`);
+}
+
+// While the app is open, also pop up a reminder at alarm time
+function checkAlarms() {
+  if (S.view !== 'main' || !S.loaded) return;
+  const now = Date.now();
+  let rang = {};
+  try { rang = JSON.parse(localStorage.getItem('tt_rang') || '{}'); } catch { /* ignore */ }
+  for (const r of S.recs.values()) {
+    if (!r.alarm || !r.time || r.done) continue;
+    const when = whenOf(itemDate(r), r.time);
+    if (!when) continue;
+    const fire = when.getTime() - Number(r.alarm) * 60000;
+    const key = `${r.id}@${fire}`;
+    if (now >= fire && now < when.getTime() + 5 * 60000 && !rang[key]) {
+      rang[key] = 1;
+      try { localStorage.setItem('tt_rang', JSON.stringify(rang)); } catch { /* ignore */ }
+      openSheet('⏰ Reminder', `<div class="stack center"><p class="big-emoji">⏰</p><p><b>${esc(r.text)}</b></p>
+        <p class="muted">${esc(fmtTime(r.time))} · ${esc(countdownTo(when) || 'now')}</p><button class="btn primary" data-act="close-sheet">OK</button></div>`);
+      if ('Notification' in window && Notification.permission === 'granted' && navigator.serviceWorker) {
+        navigator.serviceWorker.ready.then((reg) => reg.showNotification('⏰ ' + (r.text || 'Trip reminder'), { body: `${fmtTime(r.time)} · ${countdownTo(when) || 'now'}` })).catch(() => {});
+      }
+      break;
+    }
+  }
+}
+
 function impBtn(r, compact) {
   const on = isKey(r);
   return `<button class="imp ${on ? 'on' : ''} ${compact ? 'compact' : ''}" data-act="imp" data-id="${r.id}" aria-label="${on ? 'Unmark important' : 'Mark as important'}">⏰${on && !compact ? ' Important' : ''}</button>`;
@@ -483,7 +582,7 @@ function todoRow(t, withTime) {
     <div class="prow todo ${t.done ? 'done' : ''} ${key ? 'key' : ''}" data-rid="${t.id}">
       <button class="tick" data-act="toggle" data-id="${t.id}" aria-label="Done">${t.done ? '✓' : ''}</button>
       <span class="grow">${field(t, 'text', { tag: 'textarea', cls: 'p-name', ph: 'To-do', enter: 'todo' })}
-        ${withTime ? `<span class="meta">${field(t, 'time', { type: 'time', cls: `mini-time ${t.time ? '' : 'empty'}` })}${impBtn(t)}</span>` : ''}</span>
+        ${withTime ? `<span class="meta">${field(t, 'time', { type: 'time', cls: `mini-time ${t.time ? '' : 'empty'}` })}${timeExtras(t)}${impBtn(t)}</span>` : ''}</span>
       <button class="assign" data-act="assign" data-id="${t.id}" aria-label="Assign">${t.assignee ? avatar(t.assignee) : '<span class="av av-none">+</span>'}</button>
       <span class="handle" data-drag="1" aria-label="Drag to reorder">⋮⋮</span>
       <button class="x" data-act="item-del" data-id="${t.id}" aria-label="Delete">×</button>
@@ -674,7 +773,8 @@ function viewDay(trip, day, pg, total) {
         <li class="titem ${isKey(p) ? 'key' : ''}" data-rid="${p.id}">
           ${field(p, 'time', { type: 'time', cls: `t-time ${p.time ? '' : 'empty'}` })}
           <span class="t-dot"></span>
-          ${field(p, 'text', { tag: 'textarea', cls: 't-text', ph: 'What’s happening?', enter: 'plan' })}
+          <span class="t-body">${field(p, 'text', { tag: 'textarea', cls: 't-text', ph: 'What’s happening?', enter: 'plan' })}
+            ${p.time ? `<span class="meta">${timeExtras(p)}</span>` : ''}</span>
           ${impBtn(p, true)}
           ${tools(p)}
         </li>`).join('')}
@@ -1171,6 +1271,27 @@ const ACT = {
     closeSheet();
     removeMany([d.id], 'Photo', () => dropPhoto(d.id));
   },
+  'time-clear': (d) => { const r = S.recs.get(d.id); if (r) { patch(r.id, { time: '', alarm: 0 }); toast('Time cleared'); } },
+  alarm: (d) => alarmSheet(d.id),
+  'alarm-pick': (d) => alarmSheet(d.id, d.min),
+  'alarm-set': (d) => {
+    const r = S.recs.get(d.id); if (!r) return;
+    const minutes = Number(d.min) || 30;
+    const dateEl = document.getElementById('alarm-date');
+    let date = itemDate(r);
+    if (!date && dateEl) { date = dateEl.value; if (!date) { toast('Pick a date first'); return; } }
+    const when = whenOf(date, r.time);
+    if (!when) return toast('This item needs a time');
+    const day = S.recs.get(r.dayId);
+    const trip = S.recs.get(r.tripId || (day && day.tripId));
+    patch(r.id, { alarm: minutes, ...(String(r.dayId || '').startsWith('pre:') ? { date } : {}) });
+    markAdded(r.id, minutes);
+    closeSheet();
+    openICS(`${(r.text || 'reminder').replace(/[^\w ]+/g, '').trim().slice(0, 40) || 'reminder'}.ics`, buildICS(r, when, minutes, trip && trip.name));
+    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    toast(`Alarm ${alarmLabel(minutes)}. Tap Add in Calendar`);
+  },
+  'alarm-off': (d) => { const r = S.recs.get(d.id); if (!r) return; patch(r.id, { alarm: 0 }); closeSheet(); toast('Alarm removed here. Delete the event in Calendar too.'); },
   imp: (d) => { const r = S.recs.get(d.id); if (!r) return; const on = !isKey(r); patch(r.id, { important: on }); toast(on ? (r.time ? 'Marked important ⏰' : 'Marked important. Add a time to see it in Don’t miss.') : 'Not important'); },
   'shot-type': (d) => { const r = S.recs.get(d.id); if (!r) return; const i = SHOT_TYPES.findIndex((t) => t[0] === r.type); patch(r.id, { type: SHOT_TYPES[(i + 1) % SHOT_TYPES.length][0] }); },
   'shot-with': (d) => { const r = S.recs.get(d.id); if (!r) return; patch(r.id, { with: { both: 'a', a: 'b', b: 'both' }[r.with || 'both'] }); },
