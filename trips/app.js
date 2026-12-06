@@ -9,7 +9,7 @@ import { parseItinerary, splitTime } from './parse.js';
 const S = {
   store: null, recs: new Map(), unsub: null, view: 'boot', loaded: false,
   photoURL: new Map(), pendingImport: null, pendingRender: false, flash: new Set(),
-  showHeadsup: new Set(), lastPresence: 0, undo: null, dragging: false,
+  showHeadsup: new Set(), lastPresence: 0, undo: null, dragging: false, offline: {}, offlineBusy: false,
 };
 let D = null;   // tripData collection (all records)
 let PH = null;  // openTripPhotos collection (image bytes)
@@ -21,7 +21,9 @@ const $toast = document.getElementById('toast');
 const LOOKS = [['matching', 'Matching'], ['snow', 'Snow-day'], ['cozy', 'Cozy'], ['dressy', 'Dressy']];
 const EMOJIS = ['🏔️', '🏖️', '🏝️', '🏙️', '🌲', '⛩️', '🕌', '🏕️', '🚗', '✈️', '🚆', '❄️', '🌸', '🎒'];
 const REACTIONS = ['❤️', '🔥', '😍', '👀'];
-const KIND_WORD = { plan: 'a plan item', place: 'a place', todo: 'a to-do', photo: 'an outfit photo', comment: 'a message', day: 'a day', trip: 'a trip' };
+const SHOT_TYPES = [['photo', '📸', 'Photo'], ['video', '🎥', 'Video'], ['reel', '🎞️', 'Reel']];
+const KEY_RE = /\b(bus|volvo|flight|train|cab|taxi|pick-?up|check[- ]?in|check[- ]?out|depart(ure)?|boarding|ferry|airport|station|ticket|arriv(e|al)|driver|meet the driver)\b/i;
+const KIND_WORD = { plan: 'a plan item', place: 'a place', todo: 'a to-do', photo: 'an outfit photo', comment: 'a message', day: 'a day', trip: 'a trip', shot: 'a shot idea' };
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -64,8 +66,65 @@ function linkify(escaped) {
 }
 function mapLink(place, trip) {
   const q = encodeURIComponent([place, trip && trip.destination].filter(Boolean).join(', '));
-  return `https://maps.apple.com/?q=${q}`;
+  return `https://www.google.com/maps/search/?api=1&query=${q}`;
 }
+function fmtTime(t) {
+  if (!t) return '';
+  const [h, m] = t.split(':').map(Number);
+  return new Date(2000, 0, 1, h || 0, m || 0).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
+}
+// Important = marked by you, or has a time and mentions a bus/flight/train/check-in… (unless you unmarked it)
+function isKey(r) { return r.important === true || (r.important !== false && !!r.time && KEY_RE.test(r.text || '')); }
+function whenOf(date, time) {
+  if (!date || !time) return null;
+  const [h, m] = time.split(':').map(Number);
+  const d = parseDate(date); d.setHours(h || 0, m || 0, 0, 0);
+  return d;
+}
+function countdownTo(dt) {
+  if (!dt) return '';
+  const ms = dt - Date.now();
+  if (ms < -2 * 3600000) return '';
+  if (ms < 0) return 'now';
+  const mins = Math.round(ms / 60000);
+  if (mins < 60) return `in ${mins} min`;
+  const h = Math.floor(mins / 60);
+  if (h < 24) return `in ${h}h ${mins % 60}m`;
+  const d = Math.round(h / 24);
+  return `in ${d} day${d === 1 ? '' : 's'}`;
+}
+function safeUrl(u) { try { const x = new URL(String(u).trim()); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } }
+function linkName(u) { return /instagram\.com|instagr\.am/i.test(u) ? 'Instagram' : /pinterest\.|pin\.it/i.test(u) ? 'Pinterest' : /youtu/i.test(u) ? 'YouTube' : 'link'; }
+
+// ---------- photos kept on this phone (IndexedDB) so they open without internet ----------
+let idbP = null;
+function idb() {
+  if (!idbP) idbP = new Promise((res, rej) => {
+    const r = indexedDB.open('tt-photo-cache', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('p');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return idbP;
+}
+async function idbGet(id) {
+  try { const db = await idb(); return await new Promise((res) => { const q = db.transaction('p').objectStore('p').get(id); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
+  catch { return null; }
+}
+async function idbHas(id) {
+  try { const db = await idb(); return await new Promise((res) => { const q = db.transaction('p').objectStore('p').getKey(id); q.onsuccess = () => res(q.result !== undefined); q.onerror = () => res(false); }); }
+  catch { return false; }
+}
+async function idbPut(id, bytes) {
+  try { const db = await idb(); await new Promise((res) => { const tx = db.transaction('p', 'readwrite'); tx.objectStore('p').put(bytes, id); tx.oncomplete = res; tx.onerror = res; }); }
+  catch { /* storage full or private mode */ }
+}
+async function idbDel(id) {
+  try { const db = await idb(); await new Promise((res) => { const tx = db.transaction('p', 'readwrite'); tx.objectStore('p').delete(id); tx.oncomplete = res; tx.onerror = res; }); }
+  catch { /* ignore */ }
+}
+function dropPhoto(id) { PH.remove(id).catch(() => {}); idbDel(id); }
+
 function toast(msg, action) {
   $toast.innerHTML = `<span>${esc(msg)}</span>${action ? `<button data-act="${action.act}">${esc(action.label)}</button>` : ''}`;
   $toast.classList.toggle('has-action', !!action);
@@ -327,6 +386,11 @@ function renderNow() {
 }
 function finish() {
   document.querySelectorAll('textarea.auto').forEach(autosize);
+  const { tripId } = route();
+  if (tripId && S.recs.has(tripId) && navigator.onLine && !S.offlineBusy && !(S.offlineDone || (S.offlineDone = new Set())).has(tripId)) {
+    S.offlineDone.add(tripId);
+    setTimeout(() => saveTripOffline(tripId, false), 1500);
+  }
   hydratePhotos();
   if (S.flash.size) {
     S.flash.forEach((id) => document.querySelectorAll(`[data-rid="${CSS.escape(id)}"]`).forEach((el) => el.classList.add('flash')));
@@ -409,6 +473,58 @@ function topbar(trip, days, pg) {
     </header>`;
 }
 
+function impBtn(r, compact) {
+  const on = isKey(r);
+  return `<button class="imp ${on ? 'on' : ''} ${compact ? 'compact' : ''}" data-act="imp" data-id="${r.id}" aria-label="${on ? 'Unmark important' : 'Mark as important'}">⏰${on && !compact ? ' Important' : ''}</button>`;
+}
+function todoRow(t, withTime) {
+  const key = withTime && isKey(t);
+  return `
+    <div class="prow todo ${t.done ? 'done' : ''} ${key ? 'key' : ''}" data-rid="${t.id}">
+      <button class="tick" data-act="toggle" data-id="${t.id}" aria-label="Done">${t.done ? '✓' : ''}</button>
+      <span class="grow">${field(t, 'text', { tag: 'textarea', cls: 'p-name', ph: 'To-do', enter: 'todo' })}
+        ${withTime ? `<span class="meta">${field(t, 'time', { type: 'time', cls: `mini-time ${t.time ? '' : 'empty'}` })}${impBtn(t)}</span>` : ''}</span>
+      <button class="assign" data-act="assign" data-id="${t.id}" aria-label="Assign">${t.assignee ? avatar(t.assignee) : '<span class="av av-none">+</span>'}</button>
+      <span class="handle" data-drag="1" aria-label="Drag to reorder">⋮⋮</span>
+      <button class="x" data-act="item-del" data-id="${t.id}" aria-label="Delete">×</button>
+    </div>`;
+}
+function shotRow(sh) {
+  const refs = itemsOf('photo', sh.dayId).filter((p) => p.shotId === sh.id);
+  const ty = SHOT_TYPES.find((t) => t[0] === sh.type) || SHOT_TYPES[0];
+  const withWho = sh.with === 'a' || sh.with === 'b' ? nameOf(sh.with) : 'Both of us';
+  const url = safeUrl(sh.link);
+  return `
+    <div class="shot ${sh.done ? 'done' : ''}" data-rid="${sh.id}">
+      <div class="shot-top">
+        <button class="tick" data-act="toggle" data-id="${sh.id}" aria-label="Taken">${sh.done ? '✓' : ''}</button>
+        <button class="pill-btn" data-act="shot-type" data-id="${sh.id}">${ty[1]} ${ty[2]}</button>
+        <button class="pill-btn" data-act="shot-with" data-id="${sh.id}">${sh.with === 'a' || sh.with === 'b' ? avatar(sh.with) : '👫'} ${esc(withWho)}</button>
+        <span class="grow"></span>
+        <span class="handle" data-drag="1" aria-label="Drag to reorder">⋮⋮</span>
+        <button class="x" data-act="item-del" data-id="${sh.id}" aria-label="Delete">×</button>
+      </div>
+      ${field(sh, 'title', { tag: 'textarea', cls: 'shot-title', ph: 'Describe the shot, e.g. walking hand in hand on the snow', enter: 'shot' })}
+      <div class="refs">
+        ${refs.map((r) => `<div class="ph ref" data-rid="${r.id}"><button class="ph-open" data-act="photo-view" data-id="${r.id}"><img data-pid="${r.id}" alt="Pose idea"></button></div>`).join('')}
+        <label class="ph add ref"><span>＋</span><small>Pose pic</small><input type="file" accept="image/*" multiple hidden data-upload="1" data-day="${sh.dayId}" data-shot="${sh.id}"></label>
+      </div>
+      <div class="shot-link">
+        ${field(sh, 'link', { type: 'url', cls: 'link-in', ph: 'Paste an Instagram or Pinterest link' })}
+        ${url ? `<a class="open-link" href="${esc(url)}" target="_blank" rel="noopener">Open ${linkName(url)} ↗</a>` : ''}
+      </div>
+      ${field(sh, 'note', { tag: 'textarea', cls: 'shot-note', ph: 'Notes: angle, time of day, outfit…' })}
+    </div>`;
+}
+function keyTimesBox(list, heading) {
+  if (!list.length) return '';
+  return `<section class="keytimes"><b>⏰ ${heading}</b>${list.map((k) => {
+    const cd = countdownTo(k.when);
+    return `<div class="kt"><span class="kt-time">${k.day != null ? `<small>Day ${k.day + 1}</small>` : ''}${esc(fmtTime(k.time))}</span>
+      <span class="kt-text">${esc(k.text || 'Untitled')}</span>${cd ? `<span class="kt-cd">${cd}</span>` : ''}</div>`;
+  }).join('')}</section>`;
+}
+
 function viewOverview(trip, days) {
   const n = days.length;
   const end = trip.start ? addDays(trip.start, Math.max(0, n - 1)) : '';
@@ -434,6 +550,23 @@ function viewOverview(trip, days) {
       ${d != null && d > 0 ? `<p class="countdown">${d} days to go</p>` : d === 0 ? '<p class="countdown">Starts today ✨</p>' : ''}
     </section>
 
+    ${(() => {
+      const keys = [];
+      days.forEach((x, i) => {
+        const date = trip.start ? addDays(trip.start, i) : '';
+        [...itemsOf('plan', x.id), ...itemsOf('todo', x.id)].filter((r) => r.time && isKey(r) && !r.done)
+          .forEach((r) => keys.push({ day: i, time: r.time, text: r.text, when: whenOf(date, r.time) }));
+      });
+      keys.sort((a, b) => a.day - b.day || a.time.localeCompare(b.time));
+      return keyTimesBox(keys, 'Important times');
+    })()}
+
+    <div class="sec-head"><h2 class="sec">Before we go</h2><span class="sec-note">${(() => { const pre = itemsOf('todo', `pre:${trip.id}`); return pre.length ? `${pre.filter((t) => t.done).length}/${pre.length} done` : ''; })()}</span></div>
+    <section class="card list">
+      ${itemsOf('todo', `pre:${trip.id}`).map((t) => todoRow(t, false)).join('')}
+      <button class="rowadd" data-act="add-item" data-kind="todo" data-day="pre:${trip.id}">+ Add (bookings, packing, cash…)</button>
+    </section>
+
     ${todos.length ? `<section class="card">
       <div class="row-between"><span class="label">To-dos across the trip</span><b>${done}/${todos.length}</b></div>
       <span class="bar"><span style="width:${(done / todos.length) * 100}%"></span></span>
@@ -444,13 +577,14 @@ function viewOverview(trip, days) {
     <section class="card list">
       ${days.map((x, i) => {
         const td = itemsOf('todo', x.id);
-        const ph = itemsOf('photo', x.id).length;
+        const ph = itemsOf('photo', x.id).filter((p) => !p.shotId).length;
+        const shots = itemsOf('shot', x.id).length;
         const msgs = itemsOf('comment', x.id).length;
         return `<a class="dayrow" href="#/t/${trip.id}/${i + 1}" data-rid="${x.id}">
           <span class="dr-num">${pad2(i + 1)}</span>
           <span class="dr-body"><span class="dr-title">${esc(x.title || `Day ${i + 1}`)}</span>
             <span class="dr-sub">${trip.start ? fmtDay(addDays(trip.start, i)) : ''}${x.stay ? ` · 🛏 ${esc(x.stay)}` : ''}</span>
-            ${td.length || ph || msgs ? `<span class="dr-meta">${td.length ? `✓ ${td.filter((t) => t.done).length}/${td.length}` : ''}${ph ? ` · 📷 ${ph}` : ''}${msgs ? ` · 💬 ${msgs}` : ''}</span>` : ''}</span>
+            ${td.length || ph || msgs || shots ? `<span class="dr-meta">${td.length ? `✓ ${td.filter((t) => t.done).length}/${td.length}` : ''}${ph ? ` · 👗 ${ph}` : ''}${shots ? ` · 📸 ${shots}` : ''}${msgs ? ` · 💬 ${msgs}` : ''}</span>` : ''}</span>
           <span class="dr-go">›</span>
         </a>`;
       }).join('')}
@@ -467,6 +601,13 @@ function viewOverview(trip, days) {
     <section class="card">
       ${field(trip, 'info', { tag: 'textarea', cls: 'plain-in', ph: 'Package, price, hotels, agent contacts, PNRs…', rows: 3 })}
       ${contacts.length ? `<p class="links-row">${contacts.map((c) => linkify(esc(c))).join('')}</p>` : ''}
+    </section>
+
+    <h2 class="sec">Offline</h2>
+    <section class="card offline">
+      <p id="offline-status" class="small">${offlineLine(trip.id)}</p>
+      <p class="hint">Plans and lists already work without internet. Save the photos too, in case the hills have no signal.</p>
+      <button class="btn small" data-act="offline-save" data-trip="${trip.id}">📥 Save all photos on this phone</button>
     </section>
 
     <div class="pager"><span></span>${n ? `<a class="btn primary" href="#/t/${trip.id}/1">Start with Day 1 ›</a>` : ''}</div>
@@ -487,7 +628,7 @@ function viewDay(trip, day, pg, total) {
   const latest = dayRecs.reduce((m, r) => ((r.updatedAt || 0) > (m.updatedAt || 0) ? r : m), {});
 
   const outfit = (who) => {
-    const photos = itemsOf('photo', day.id).filter((p) => p.who === who);
+    const photos = itemsOf('photo', day.id).filter((p) => p.who === who && !p.shotId);
     return `
       <div class="outfit">
         <p class="who">${avatar(who)}${esc(nameOf(who))}</p>
@@ -524,13 +665,17 @@ function viewDay(trip, day, pg, total) {
     ${showHeads ? `<section class="headsup"><b>Heads-up</b>${field(day, 'headsup', { tag: 'textarea', cls: 'heads-in', ph: 'Roads may close after snowfall…' })}</section>`
       : `<button class="add-heads" data-act="show-heads" data-day="${day.id}">⚠︎ Add a heads-up</button>`}
 
+    ${keyTimesBox([...plan, ...todos].filter((r) => r.time && isKey(r) && !r.done).sort((a, b) => a.time.localeCompare(b.time))
+      .map((r) => ({ time: r.time, text: r.text, when: whenOf(date, r.time) })), 'Don’t miss')}
+
     <div class="sec-head"><h2 class="sec">Plan</h2><span class="sec-note">${plan.length > 1 ? 'hold ⋮⋮ to reorder' : ''}</span></div>
     <ol class="timeline">
       ${plan.map((p) => `
-        <li class="titem" data-rid="${p.id}">
+        <li class="titem ${isKey(p) ? 'key' : ''}" data-rid="${p.id}">
           ${field(p, 'time', { type: 'time', cls: `t-time ${p.time ? '' : 'empty'}` })}
           <span class="t-dot"></span>
           ${field(p, 'text', { tag: 'textarea', cls: 't-text', ph: 'What’s happening?', enter: 'plan' })}
+          ${impBtn(p, true)}
           ${tools(p)}
         </li>`).join('')}
       <li class="tadd"><button data-act="add-item" data-kind="plan" data-day="${day.id}">+ Add to plan</button></li>
@@ -554,15 +699,15 @@ function viewDay(trip, day, pg, total) {
       <div class="outfits">${outfit('a')}${outfit('b')}</div>
     </section>
 
+    <div class="sec-head"><h2 class="sec">Shot list</h2><span class="sec-note">${(() => { const sh = itemsOf('shot', day.id); return sh.length ? `${sh.filter((x) => x.done).length}/${sh.length} taken` : 'photos & reels to take'; })()}</span></div>
+    <section class="shots">
+      ${itemsOf('shot', day.id).map(shotRow).join('')}
+    </section>
+    <button class="btn wide" data-act="add-item" data-kind="shot" data-day="${day.id}">+ Add a shot idea</button>
+
     <div class="sec-head"><h2 class="sec">To-do</h2><span class="sec-note">${todos.length ? `${todos.filter((t) => t.done).length}/${todos.length} done` : ''}</span></div>
     <section class="card list">
-      ${todos.map((t) => `
-        <div class="prow ${t.done ? 'done' : ''}" data-rid="${t.id}">
-          <button class="tick" data-act="toggle" data-id="${t.id}" aria-label="Done">${t.done ? '✓' : ''}</button>
-          <span class="grow">${field(t, 'text', { tag: 'textarea', cls: 'p-name', ph: 'To-do', enter: 'todo' })}</span>
-          <button class="assign" data-act="assign" data-id="${t.id}" aria-label="Assign">${t.assignee ? avatar(t.assignee) : '<span class="av av-none">+</span>'}</button>
-          ${tools(t)}
-        </div>`).join('')}
+      ${todos.map((t) => todoRow(t, true)).join('')}
       <button class="rowadd" data-act="add-item" data-kind="todo" data-day="${day.id}">+ Add a to-do</button>
     </section>
 
@@ -621,7 +766,7 @@ document.addEventListener('change', (e) => {
     if (el.type === 'date' || el.type === 'time') { el.blur(); renderNow(); }
     return;
   }
-  if (el.dataset && el.dataset.upload) uploadPhotos(el.dataset.day, el.dataset.who, [...el.files]);
+  if (el.dataset && el.dataset.upload) uploadPhotos(el.dataset.day, el.dataset.who || '', [...el.files], el.dataset.shot || '');
 });
 document.addEventListener('focusout', (e) => { const el = e.target; if (el.classList && el.classList.contains('ed')) commitEdit(el); });
 
@@ -631,7 +776,7 @@ document.addEventListener('keydown', (e) => {
   if (!el.dataset || !el.dataset.enter) return;
   const rec = S.recs.get(el.dataset.id);
   if (!rec) return;
-  const f = rec.kind === 'place' ? 'name' : 'text';
+  const f = rec.kind === 'place' ? 'name' : rec.kind === 'shot' ? 'title' : 'text';
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     commitEdit(el);
@@ -659,8 +804,14 @@ function focusLater(id, f, atEnd) {
 }
 function newItem(kind, dayId, extra = {}) {
   const day = S.recs.get(dayId);
-  const base = { tripId: day.tripId, dayId, order: extra.order ?? nextOrder(itemsOf(kind, dayId)) };
-  const fields = { plan: { time: '', text: '' }, place: { name: '', note: '', done: false }, todo: { text: '', done: false, assignee: '' } }[kind];
+  const tripId = day ? day.tripId : String(dayId).startsWith('pre:') ? dayId.slice(4) : '';
+  const base = { tripId, dayId, order: extra.order ?? nextOrder(itemsOf(kind, dayId)) };
+  const fields = {
+    plan: { time: '', text: '' },
+    place: { name: '', note: '', done: false },
+    todo: { text: '', done: false, assignee: '', time: '' },
+    shot: { title: '', type: 'photo', with: 'both', link: '', note: '', done: false },
+  }[kind];
   return create(kind, { ...fields, ...extra, ...base }, { quiet: true });
 }
 
@@ -740,11 +891,11 @@ async function compress(file) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function uploadPhotos(dayId, who, files) {
+async function uploadPhotos(dayId, who, files, shotId = '') {
   if (!files.length) return;
   toast(`Adding ${files.length} photo${files.length === 1 ? '' : 's'}…`);
   const day = S.recs.get(dayId);
-  let order = nextOrder(itemsOf('photo', dayId).filter((p) => p.who === who));
+  let order = nextOrder(itemsOf('photo', dayId).filter((p) => (shotId ? p.shotId === shotId : p.who === who && !p.shotId)));
   let ok = 0;
   for (const f of files) {
     try {
@@ -752,7 +903,8 @@ async function uploadPhotos(dayId, who, files) {
       const pid = newId();
       await PH.put({ id: pid, b64: bytesToB64(bytes), updatedAt: Date.now() });
       S.photoURL.set(pid, URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })));
-      create('photo', { id: pid, tripId: day.tripId, dayId, who, order: order++, reactions: {} });
+      idbPut(pid, bytes);
+      create('photo', { id: pid, tripId: day.tripId, dayId, who: shotId ? '' : who, shotId, order: order++, reactions: {} });
       ok++;
     } catch (e) {
       if (e && e.code === 'permission-denied') return renderRulesNeeded();
@@ -769,11 +921,44 @@ async function uploadPhotos(dayId, who, files) {
 
 async function photoURL(pid) {
   if (S.photoURL.has(pid)) return S.photoURL.get(pid);
-  const rec = await PH.get(pid);
-  if (!rec || !rec.b64) return null;
-  const url = URL.createObjectURL(new Blob([b64ToBytes(rec.b64)], { type: 'image/jpeg' }));
+  let bytes = await idbGet(pid);
+  if (!bytes) {
+    const rec = await PH.get(pid);
+    if (!rec || !rec.b64) return null;
+    bytes = b64ToBytes(rec.b64);
+    idbPut(pid, bytes);
+  }
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
   S.photoURL.set(pid, url);
   return url;
+}
+
+// Download every photo of a trip onto this phone (runs quietly when online)
+async function saveTripOffline(tripId, loud) {
+  if (S.offlineBusy) return;
+  const ids = all('photo').filter((p) => p.tripId === tripId).map((p) => p.id);
+  S.offlineBusy = true;
+  let have = 0, failed = 0;
+  for (const id of ids) {
+    if (await idbHas(id)) { have++; continue; }
+    try {
+      const rec = await PH.get(id);
+      if (rec && rec.b64) { await idbPut(id, b64ToBytes(rec.b64)); have++; } else failed++;
+    } catch { failed++; }
+    if (loud) toast(`Saving photos for offline… ${have}/${ids.length}`);
+  }
+  S.offlineBusy = false;
+  S.offline[tripId] = { have, total: ids.length };
+  const el = document.getElementById('offline-status');
+  if (el) el.innerHTML = offlineLine(tripId);
+  if (loud) toast(failed ? `${have}/${ids.length} saved. Try again with better internet.` : `All ${ids.length} photos saved on this phone ✓`);
+}
+function offlineLine(tripId) {
+  const o = S.offline[tripId];
+  if (!o) return 'Checking offline photos…';
+  if (!o.total) return 'No photos yet';
+  const word = o.total === 1 ? 'photo' : 'photos';
+  return o.have >= o.total ? `✓ ${o.total === 1 ? 'The' : `All ${o.total}`} ${word} saved on this phone` : `${o.have}/${o.total} ${word} saved on this phone`;
 }
 function hydratePhotos() {
   document.querySelectorAll('img[data-pid]').forEach(async (img) => {
@@ -924,10 +1109,10 @@ const ACT = {
   'trip-del': (d) => {
     const t = S.recs.get(d.id);
     if (!t || !confirm(`Delete “${t.name || 'this trip'}” with all its days, photos and chat?`)) return;
-    const ids = daysOf(t.id).flatMap((x) => [...childIds(x.id), x.id]);
+    const ids = [...S.recs.values()].filter((r) => r.tripId === t.id).map((r) => r.id);
     const photos = photoIdsIn(ids);
     go(null);
-    removeMany([...ids, t.id], 'Trip', () => photos.forEach((id) => PH.remove(id).catch(() => {})));
+    removeMany([...ids, t.id], 'Trip', () => photos.forEach(dropPhoto));
   },
   emoji: (d) => openSheet('Trip icon', `<div class="emojis big">${EMOJIS.map((e) => `<button data-act="emoji-set" data-id="${d.id}" data-e="${e}">${e}</button>`).join('')}</div>`),
   'emoji-set': (d) => { closeSheet(); patch(d.id, { emoji: d.e }); },
@@ -948,14 +1133,15 @@ const ACT = {
     const ids = [...childIds(day.id), day.id];
     const photos = photoIdsIn(ids);
     go(day.tripId, Math.max(0, page - 1));
-    removeMany(ids, 'Day', () => photos.forEach((id) => PH.remove(id).catch(() => {})));
+    removeMany(ids, 'Day', () => photos.forEach(dropPhoto));
   },
   'show-heads': (d) => { S.showHeadsup.add(d.day); focusLater(d.day, 'headsup'); },
-  'add-item': (d) => { const r = newItem(d.kind, d.day); focusLater(r.id, d.kind === 'place' ? 'name' : 'text'); },
+  'add-item': (d) => { const r = newItem(d.kind, d.day); focusLater(r.id, d.kind === 'place' ? 'name' : d.kind === 'shot' ? 'title' : 'text'); },
   'item-del': (d) => {
     const r = S.recs.get(d.id);
     if (!r) return;
-    removeMany([r.id], { plan: 'Plan item', place: 'Place', todo: 'To-do', comment: 'Message' }[r.kind] || 'Item');
+    const refs = r.kind === 'shot' ? all('photo').filter((p) => p.shotId === r.id).map((p) => p.id) : [];
+    removeMany([r.id, ...refs], { plan: 'Plan item', place: 'Place', todo: 'To-do', comment: 'Message', shot: 'Shot' }[r.kind] || 'Item', () => refs.forEach(dropPhoto));
   },
   undo: () => {
     const items = S.undo; S.undo = null;
@@ -983,8 +1169,12 @@ const ACT = {
   'photo-view': (d) => photoViewer(d.id),
   'photo-del': (d) => {
     closeSheet();
-    removeMany([d.id], 'Photo', () => PH.remove(d.id).catch(() => {}));
+    removeMany([d.id], 'Photo', () => dropPhoto(d.id));
   },
+  imp: (d) => { const r = S.recs.get(d.id); if (!r) return; const on = !isKey(r); patch(r.id, { important: on }); toast(on ? (r.time ? 'Marked important ⏰' : 'Marked important. Add a time to see it in Don’t miss.') : 'Not important'); },
+  'shot-type': (d) => { const r = S.recs.get(d.id); if (!r) return; const i = SHOT_TYPES.findIndex((t) => t[0] === r.type); patch(r.id, { type: SHOT_TYPES[(i + 1) % SHOT_TYPES.length][0] }); },
+  'shot-with': (d) => { const r = S.recs.get(d.id); if (!r) return; patch(r.id, { with: { both: 'a', a: 'b', b: 'both' }[r.with || 'both'] }); },
+  'offline-save': (d) => saveTripOffline(d.trip, true),
   'import-go': () => {
     const data = S.importData; S.importData = null;
     closeSheet();

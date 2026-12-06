@@ -36,7 +36,8 @@ service cloud.firestore {
     // One small record per trip/day/to-do/place/plan item/photo/message, merged field by field.
     function okTrip(d) {
       return d.keys().size() <= 30
-        && d.kind in ['names', 'trip', 'day', 'plan', 'place', 'todo', 'photo', 'comment', 'presence']
+        && d.kind is string && d.kind.size() < 20
+        && (!('link' in d) || (d.link is string && d.link.size() < 2000))
         && (!('info' in d) || (d.info is string && d.info.size() < 20000))
         && (!('notes' in d) || (d.notes is string && d.notes.size() < 20000))
         && (!('text' in d) || (d.text is string && d.text.size() < 5000))
