@@ -548,7 +548,9 @@ function viewInvest() {
   const chips = [['all', 'Everyone'], ['a', n.a], ['b', n.b], ['joint', 'Joint']];
 
   return `
-    <header class="top"><h1>Investments</h1></header>
+    <header class="top"><h1>Investments</h1>
+      <button class="btn small" data-act="import-shots"><svg viewBox="0 0 24 24" class="faceicon sm"><rect x="3" y="5" width="18" height="15" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 5l1.5-2h5L16 5"/></svg> Import screenshots</button>
+    </header>
     <div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.owner === k ? 'on' : ''}" data-act="owner" data-owner="${k}">${esc(l)}</button>`).join('')}</div>
 
     <section class="card">
@@ -995,6 +997,120 @@ function faceError(e) {
   return (e && e.message) || 'Face ID didn’t work.';
 }
 
+/* ------------------------------------------------------------------ */
+/* Import holdings from screenshots (on-device OCR)                     */
+/* ------------------------------------------------------------------ */
+function importSheet() {
+  openSheet('Import from screenshots', `
+    <div class="stack">
+      <p class="muted">Screenshot your holdings in Groww, Kuvera, Coin, INDmoney or your broker app. Scroll and take more screenshots until every fund is covered. Overlaps are fine: repeats are merged.</p>
+      <p class="small muted">🔒 Screenshots are read on this phone and never uploaded.</p>
+      <label class="btn primary">Choose screenshots<input type="file" id="shots" accept="image/*" multiple hidden></label>
+    </div>`);
+  document.getElementById('shots').onchange = (e) => runImport([...e.target.files]);
+}
+
+async function runImport(files) {
+  if (!files.length) return;
+  const n = files.length;
+  openSheet('Reading screenshots', `
+    <div class="stack">
+      <p id="imp-msg" class="muted center">Getting the text reader ready…</p>
+      <span class="bar"><span id="imp-bar" style="width:2%"></span></span>
+      <p class="small muted center">The first time takes longer (a one-time ~7 MB download). Keep the app open.</p>
+    </div>`);
+  const set = (msg, pct) => {
+    const m = document.getElementById('imp-msg'), b = document.getElementById('imp-bar');
+    if (m && msg) m.textContent = msg;
+    if (b && pct != null) b.style.width = `${Math.max(2, Math.min(100, pct * 100))}%`;
+  };
+  let idx = 0;
+  try {
+    const [OCR, P] = await Promise.all([import('./ocr.js'), import('./ocr-parse.js')]);
+    const res = await OCR.readScreenshots(files, settings().currency, (p) => {
+      if (p.index != null) idx = p.index;
+      if (p.phase === 'loading') set('Getting the text reader ready…', (p.pct || 0) * 0.15);
+      else set(`Reading screenshot ${idx + 1} of ${n}…`, 0.15 + 0.85 * ((idx + (p.pct || 0)) / n));
+    });
+    reviewImport(res, n, P);
+  } catch (e) {
+    openSheet('Import from screenshots', `<div class="stack"><p class="error">${esc(e.message || e)}</p>
+      <button class="btn" data-act="import-shots">Try again</button></div>`);
+  }
+}
+
+function reviewImport(res, nFiles, P) {
+  const holdings = list('holding');
+  const rows = res.rows;
+  if (!rows.length) {
+    openSheet('Nothing found', `<div class="stack">
+      <p class="muted">I couldn’t find any holdings. Make sure each screenshot shows the fund names with their current and invested amounts, and isn’t cropped.</p>
+      <button class="btn primary" data-act="import-shots">Choose other screenshots</button></div>`);
+    return;
+  }
+  rows.forEach((r) => {
+    let best = null, bs = 0;
+    holdings.forEach((h) => { const sc = P.similarity(h.name, r.name); if (sc > bs) { bs = sc; best = h; } });
+    r.match = bs >= P.SAME ? best : null;
+    r.type = r.match ? r.match.type : P.guessType(r.name);
+  });
+  S.importRows = rows;
+  const nNew = rows.filter((r) => !r.match).length;
+  const nUpd = rows.length - nNew;
+  const fmt = (v) => (v == null ? '' : Number(v).toLocaleString('en-IN'));
+  openSheet('Review import', `
+    <div class="stack">
+      <p class="muted small">Found <b>${rows.length}</b> holding${rows.length === 1 ? '' : 's'} in ${nFiles} screenshot${nFiles === 1 ? '' : 's'}${res.repeats ? ` · ${res.repeats} repeat${res.repeats === 1 ? '' : 's'} merged` : ''}.
+        ${nUpd ? `${nUpd} will update existing holdings.` : ''} Check the numbers, then save.</p>
+      ${nNew ? `<div class="field"><label class="lbl">New holdings belong to</label>
+        <div class="seg">${who3().map(([k, l]) => `<label><input type="radio" name="imp-owner" value="${k}" ${k === 'a' ? 'checked' : ''}><span>${esc(l)}</span></label>`).join('')}</div></div>` : ''}
+      <div class="imp-list">${rows.map((r, i) => `
+        <div class="imp-row ${r.unsure || r.conflict ? 'warn-row' : ''}">
+          <div class="imp-head"><input type="checkbox" class="imp-on" data-i="${i}" checked aria-label="Include">
+            <input class="input imp-name" data-i="${i}" value="${esc(r.name)}" maxlength="140"></div>
+          <div class="row2">
+            <div class="field"><label class="lbl">Current value</label><input class="input imp-cur" data-i="${i}" inputmode="decimal" value="${fmt(r.current)}"></div>
+            <div class="field"><label class="lbl">Invested</label><input class="input imp-inv" data-i="${i}" inputmode="decimal" value="${fmt(r.invested)}"></div>
+          </div>
+          <p class="small ${r.match ? 'upd' : 'muted'}">${r.match
+            ? `↻ Updates “${esc(r.match.name)}” · was ${money(num(r.match.current))}`
+            : `＋ New · ${invOf(r.type)[1]}${r.plan ? ` · ${r.plan}` : ''}`}</p>
+          ${r.unsure || r.conflict ? '<p class="small warn-text">⚠ These numbers look unusual. Please check them against the screenshot.</p>' : ''}
+        </div>`).join('')}</div>
+      <button class="btn primary" data-act="import-save">Save ${rows.length} holding${rows.length === 1 ? '' : 's'}</button>
+      <p class="small muted center">Holdings that aren’t in these screenshots stay as they are.</p>
+    </div>`);
+}
+
+async function saveImport() {
+  const rows = S.importRows || [];
+  const panel = $sheet;
+  const ownerEl = panel.querySelector('input[name="imp-owner"]:checked');
+  const owner = ownerEl ? ownerEl.value : 'a';
+  const val = (cls, i) => { const el = panel.querySelector(`.${cls}[data-i="${i}"]`); return el ? el.value : ''; };
+  let upd = 0, add = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const on = panel.querySelector(`.imp-on[data-i="${i}"]`);
+    if (!on || !on.checked) continue;
+    const r = rows[i];
+    const name = val('imp-name', i).trim();
+    const cur = num(val('imp-cur', i));
+    const inv = num(val('imp-inv', i));
+    if (!name || !(cur > 0)) continue;
+    if (r.match) {
+      await save({ ...r.match, current: cur, invested: inv > 0 ? inv : r.match.invested, asOf: today() });
+      upd++;
+    } else {
+      await save({ kind: 'holding', name, type: r.type, owner, invested: inv > 0 ? inv : cur, current: cur, asOf: today(),
+        note: r.plan ? `${r.plan} · added from screenshot` : 'Added from screenshot' });
+      add++;
+    }
+  }
+  S.importRows = null;
+  closeSheet();
+  toast([upd && `${upd} updated`, add && `${add} added`].filter(Boolean).join(' · ') || 'Nothing saved');
+}
+
 async function exportBackup() {
   const data = JSON.stringify({ app: 'twofold', version: 1, exportedAt: new Date().toISOString(), records: [...S.recs.values()] }, null, 2);
   const name = `twofold-backup-${today()}.json`;
@@ -1070,6 +1186,8 @@ const ACT = {
     save({ ...t, plan: (t.plan || []).filter((p) => p.id !== d.pid) });
   },
   export: () => exportBackup(),
+  'import-shots': () => importSheet(),
+  'import-save': () => saveImport(),
   'face-on': () => faceSetupSheet('pass'),
   'face-create': async () => {
     const s = S.faceSetup;
