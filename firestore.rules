@@ -1,0 +1,40 @@
+rules_version = '2';
+
+// Only the two of you can touch anything.
+// After you both create accounts, replace the two IDs below with your real user IDs
+// (the app shows each person's ID on the "Almost there" screen), then run:
+//   firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isUs() {
+      return request.auth != null
+        && request.auth.uid in ['REPLACE_WITH_UID_1', 'REPLACE_WITH_UID_2'];
+    }
+
+    // Vault settings: salt + passphrase check. Created once, never overwritten,
+    // so nobody can swap in a different passphrase.
+    match /vault/meta {
+      allow read: if isUs();
+      allow create: if isUs()
+        && request.resource.data.keys().hasOnly(['v', 'kdf', 'iterations', 'salt', 'verifier', 'createdAt']);
+      allow update, delete: if false;
+    }
+
+    // Every record is ciphertext. The server only checks its shape and size.
+    match /items/{id} {
+      allow read, delete: if isUs();
+      allow create, update: if isUs()
+        && request.resource.data.keys().hasOnly(['iv', 'ct', 'updatedAt'])
+        && request.resource.data.iv is string
+        && request.resource.data.ct is string
+        && request.resource.data.ct.size() < 300000
+        && request.resource.data.updatedAt is int;
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
