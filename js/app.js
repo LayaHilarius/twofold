@@ -183,7 +183,7 @@ function catFromLabel(label) {
 }
 async function processInbox(entries) {
   if (!S.key || !entries || !entries.length) return;
-  const added = [];
+  const added = [], skipped = [];
   for (const e of entries) {
     const id = `qa-${e.id}`;
     const amount = num(e.amount);
@@ -194,10 +194,13 @@ async function processInbox(entries) {
       // same id on both phones → never added twice
       await save({ id, kind: 'expense', title: note || catOf(category)[1], amount, category, date, paidBy: e.by === 'b' ? 'b' : 'a', split: 'equal', tripId: '', note: 'Added with Back Tap' });
       added.push(`${money(amount)} ${catOf(category)[2]}`);
+    } else if (!S.recs.has(id)) {
+      skipped.push(String(e.amount || '').slice(0, 12));
     }
     S.inbox.remove(e.id).catch(() => {});
   }
   if (added.length) toast(`⚡ Added ${added.join(', ')}`);
+  else if (skipped.length) toast(`⚠️ Back Tap entry skipped: the amount was “${skipped[0]}”, not a number. In the shortcut’s Text, replace AMOUNT with the Provided Input variable.`);
 }
 
 function inboxLine() {
