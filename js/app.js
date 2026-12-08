@@ -167,7 +167,9 @@ function startInbox() {
   if (S.inboxUnsub) { try { S.inboxUnsub(); } catch { /* ignore */ } }
   S.inboxKey = k;
   S.inbox = S.store.col(`inbox/${k}/entries`);
-  S.inboxUnsub = S.inbox.subscribe((list) => processInbox(list), () => {});
+  S.inboxStatus = 'connecting';
+  S.inboxUnsub = S.inbox.subscribe((list) => { S.inboxStatus = 'ok'; S.inboxSeen = (S.inboxSeen || 0) + list.length; processInbox(list); updateInboxLine(); },
+    (e) => { S.inboxStatus = `error: ${(e && (e.code || e.message)) || e}`; updateInboxLine(); });
 }
 function stopInbox() {
   if (S.inboxUnsub) { try { S.inboxUnsub(); } catch { /* ignore */ } }
@@ -198,6 +200,14 @@ async function processInbox(entries) {
   if (added.length) toast(`⚡ Added ${added.join(', ')}`);
 }
 
+function inboxLine() {
+  const st = S.inboxStatus;
+  if (st === 'ok') return '✅ Twofold is listening for Back Tap entries.';
+  if (st === 'connecting' || !st) return '⏳ Connecting to the inbox…';
+  return `⚠️ Twofold can’t read the inbox (${esc(st.replace('error: ', ''))}). Check that the latest rules are published in Firebase.`;
+}
+function updateInboxLine() { const el = document.getElementById('inbox-line'); if (el) el.innerHTML = inboxLine(); }
+
 const SHORTCUT_CATS = () => CATS.map((c) => c[1]).join('\n');
 function quickURL(k) {
   return `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG ? FIREBASE_CONFIG.projectId : 'PROJECT'}/databases/(default)/documents/inbox/${k}/entries?key=${FIREBASE_CONFIG ? FIREBASE_CONFIG.apiKey : 'KEY'}`;
@@ -219,6 +229,7 @@ async function quickSheet() {
   const copy = (what, label) => `<button class="btn small" data-act="copy" data-what="${what}">${label}</button>`;
   openSheet('⚡ Back Tap quick add', `
     <div class="stack">
+      <p class="card info small" id="inbox-line">${inboxLine()}</p>
       <p class="muted">You build this once per phone in Apple’s <b>Shortcuts</b> app (about 5 minutes). After that: double-tap the back of the iPhone, type the amount, pick a category, add a note if you like, and it lands here.</p>
       <div class="field"><label class="lbl">This phone belongs to (who paid)</label>
         <div class="seg">${[['a', n.a], ['b', n.b]].map(([w, l]) => `<label><input type="radio" name="qby" value="${w}" ${by === w ? 'checked' : ''}><span>${esc(l)}</span></label>`).join('')}</div></div>
