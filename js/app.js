@@ -125,7 +125,7 @@ async function onRaw(raw) {
   if (bad) toast(`${bad} record(s) couldn't be decrypted`);
   renderMain();
   startInbox();
-  if (S.recs.has('settings') && !S.fixing) { S.fixing = true; fixOldQuickAdds().finally(() => { S.fixing = false; }); }
+  if (!S.fixing && list('expense').some((r) => String(r.id).startsWith('qa-') && !r.qaChecked)) { S.fixing = true; fixOldQuickAdds().finally(() => { S.fixing = false; }); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -182,13 +182,15 @@ function catFromLabel(label) {
   const hit = CATS.find((c) => c[1].toLowerCase() === l || c[0] === l) || CATS.find((c) => c[1].toLowerCase().includes(l) || l.includes(c[1].toLowerCase().split(' ')[0]));
   return hit ? hit[0] : 'other';
 }
+// Back Tap expenses created by an older version of the app (on either phone) were split
+// equally. Correct each one once; after that, a manual change to the split is kept.
 async function fixOldQuickAdds() {
-  const st = S.recs.get('settings') || {};
-  if (st.qaFix || !S.key) return;
+  if (!S.key) return;
   for (const r of list('expense')) {
-    if (String(r.id).startsWith('qa-') && r.split === 'equal') await save({ ...r, split: r.paidBy === 'b' ? 'b' : 'a' });
+    if (String(r.id).startsWith('qa-') && !r.qaChecked) {
+      await save({ ...r, split: r.split === 'equal' ? (r.paidBy === 'b' ? 'b' : 'a') : r.split, qaChecked: 1 });
+    }
   }
-  await save({ ...(S.recs.get('settings') || {}), id: 'settings', kind: 'settings', qaFix: 1 });
 }
 async function processInbox(entries) {
   if (!S.key || !entries || !entries.length) return;
@@ -201,7 +203,7 @@ async function processInbox(entries) {
       const date = /^\d{4}-\d{2}-\d{2}$/.test(e.date || '') ? e.date : today();
       const note = String(e.note || '').trim();
       // same id on both phones → never added twice
-      await save({ id, kind: 'expense', title: note || catOf(category)[1], amount, category, date, paidBy: e.by === 'b' ? 'b' : 'a', split: e.by === 'b' ? 'b' : 'a', tripId: '', note: 'Added with Back Tap' });
+      await save({ id, kind: 'expense', title: note || catOf(category)[1], amount, category, date, paidBy: e.by === 'b' ? 'b' : 'a', split: e.by === 'b' ? 'b' : 'a', tripId: '', note: 'Added with Back Tap', qaChecked: 1 });
       added.push(`${money(amount)} ${catOf(category)[2]}`);
     } else if (!S.recs.has(id)) {
       skipped.push(String(e.amount || '').slice(0, 12));
