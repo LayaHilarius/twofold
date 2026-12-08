@@ -203,7 +203,7 @@ function quickURL(k) {
   return `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG ? FIREBASE_CONFIG.projectId : 'PROJECT'}/databases/(default)/documents/inbox/${k}/entries?key=${FIREBASE_CONFIG ? FIREBASE_CONFIG.apiKey : 'KEY'}`;
 }
 function quickBody(by) {
-  return `{"fields":{"amount":{"stringValue":"AMOUNT"},"category":{"stringValue":"CATEGORY"},"note":{"stringValue":"NOTE"},"date":{"stringValue":"DATE"},"by":{"stringValue":"${by}"}}}`;
+  return `{"fields":{"amount":{"stringValue":"AMOUNT"},"category":{"stringValue":"CATEGORY"},"note":{"stringValue":"NOTE"},"by":{"stringValue":"${by}"}}}`;
 }
 async function quickSheet() {
   let k = settings().quickKey;
@@ -228,11 +228,10 @@ async function quickSheet() {
         ${step(3, `Add <b>List</b> and paste these categories (one per line): ${copy('cats', 'Copy categories')}`)}
         ${step(4, 'Add <b>Choose from List</b> → prompt <i>Category</i>.')}
         ${step(5, 'Add <b>Ask for Input</b> → Input type <b>Text</b> → prompt <i>Description (optional)</i>.')}
-        ${step(6, 'Add <b>Format Date</b> → Date: <b>Current Date</b> → Date Format: <b>Custom</b> → <code>yyyy-MM-dd</code>.')}
-        ${step(7, `Add <b>Text</b> and paste this: ${copy('body', 'Copy text')}<br><span class="small muted">Then replace the words with variables (tap the word, then pick from the bar above the keyboard): <b>AMOUNT</b> → Provided Input (step 2), <b>CATEGORY</b> → Chosen Item, <b>NOTE</b> → Provided Input (step 5), <b>DATE</b> → Formatted Date.</span>`)}
-        ${step(8, `Add <b>Get Contents of URL</b> → paste the address: ${copy('url', 'Copy address')}<br><span class="small muted">Tap ▸ → Method <b>POST</b> → Headers: add <b>Content-Type</b> = <b>application/json</b> → Request Body <b>File</b> → choose <b>Text</b>.</span>`)}
-        ${step(9, 'Optional: add <b>Show Notification</b> → <i>Added to Twofold ✓</i>.')}
-        ${step(10, 'iPhone <b>Settings → Accessibility → Touch → Back Tap → Double Tap</b> → pick <b>Add expense</b>.')}
+        ${step(6, `Add <b>Text</b> and paste this: ${copy('body', 'Copy text')}<br><span class="small muted">Then replace 3 words with variables (delete the word, then tap the variable in the bar above the keyboard): <b>AMOUNT</b> → Provided Input (the amount), <b>CATEGORY</b> → Chosen Item, <b>NOTE</b> → Provided Input (the description). Expenses are dated today.</span>`)}
+        ${step(7, `Add <b>Get Contents of URL</b> → paste the address: ${copy('url', 'Copy address')}<br><span class="small muted">Tap ▸ → Method <b>POST</b> → Headers: add <b>Content-Type</b> = <b>application/json</b> → Request Body <b>File</b> → choose <b>Text</b>.</span>`)}
+        ${step(8, 'Optional: add <b>Show Notification</b> → <i>Added to Twofold ✓</i>.')}
+        ${step(9, 'iPhone <b>Settings → Accessibility → Touch → Back Tap → Double Tap</b> → pick <b>Add expense</b>.')}
       </ol>
       <p class="small muted">The address contains a private key for your inbox. Only your two Twofold accounts can read the inbox, and each entry is moved into your encrypted expenses and deleted as soon as Twofold is open. Don’t share it. Avoid typing double quotes (") in the description.</p>
       <p class="small muted">Expenses are split equally and paid by the person picked above. You can edit them in Twofold anytime.</p>
