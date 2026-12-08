@@ -79,7 +79,7 @@ function pct(n) { return `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`; }
 function list(kind) { return [...S.recs.values()].filter((r) => r.kind === kind); }
 function settings() {
   const s = S.recs.get('settings') || {};
-  return { names: { a: 'Me', b: 'Partner', ...(s.names || {}) }, currency: s.currency || 'INR' };
+  return { names: { a: 'Me', b: 'Partner', ...(s.names || {}) }, currency: s.currency || 'INR', quickKey: s.quickKey || '' };
 }
 function nm(who) { const n = settings().names; return who === 'a' ? n.a : who === 'b' ? n.b : 'Joint'; }
 function toast(msg) {
@@ -124,6 +124,7 @@ async function onRaw(raw) {
   S.recs = next;
   if (bad) toast(`${bad} record(s) couldn't be decrypted`);
   renderMain();
+  startInbox();
 }
 
 /* ------------------------------------------------------------------ */
@@ -157,6 +158,88 @@ async function afterAuth() {
   renderVaultUnlock();
 }
 
+/* ------------------------------------------------------------------ */
+/* Quick add inbox (Back Tap → Shortcut → Firestore inbox → here)       */
+/* ------------------------------------------------------------------ */
+function startInbox() {
+  const k = settings().quickKey;
+  if (!k || !S.key || !S.store.col || S.inboxKey === k) return;
+  if (S.inboxUnsub) { try { S.inboxUnsub(); } catch { /* ignore */ } }
+  S.inboxKey = k;
+  S.inbox = S.store.col(`inbox/${k}/entries`);
+  S.inboxUnsub = S.inbox.subscribe((list) => processInbox(list), () => {});
+}
+function stopInbox() {
+  if (S.inboxUnsub) { try { S.inboxUnsub(); } catch { /* ignore */ } }
+  S.inboxUnsub = null; S.inboxKey = null; S.inbox = null;
+}
+function catFromLabel(label) {
+  const l = String(label || '').toLowerCase().replace(/[^a-z& ]/g, '').trim();
+  if (!l) return 'other';
+  const hit = CATS.find((c) => c[1].toLowerCase() === l || c[0] === l) || CATS.find((c) => c[1].toLowerCase().includes(l) || l.includes(c[1].toLowerCase().split(' ')[0]));
+  return hit ? hit[0] : 'other';
+}
+async function processInbox(entries) {
+  if (!S.key || !entries || !entries.length) return;
+  const added = [];
+  for (const e of entries) {
+    const id = `qa-${e.id}`;
+    const amount = num(e.amount);
+    if (!S.recs.has(id) && amount > 0) {
+      const category = catFromLabel(e.category);
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(e.date || '') ? e.date : today();
+      const note = String(e.note || '').trim();
+      // same id on both phones → never added twice
+      await save({ id, kind: 'expense', title: note || catOf(category)[1], amount, category, date, paidBy: e.by === 'b' ? 'b' : 'a', split: 'equal', tripId: '', note: 'Added with Back Tap' });
+      added.push(`${money(amount)} ${catOf(category)[2]}`);
+    }
+    S.inbox.remove(e.id).catch(() => {});
+  }
+  if (added.length) toast(`⚡ Added ${added.join(', ')}`);
+}
+
+const SHORTCUT_CATS = () => CATS.map((c) => c[1]).join('\n');
+function quickURL(k) {
+  return `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG ? FIREBASE_CONFIG.projectId : 'PROJECT'}/databases/(default)/documents/inbox/${k}/entries?key=${FIREBASE_CONFIG ? FIREBASE_CONFIG.apiKey : 'KEY'}`;
+}
+function quickBody(by) {
+  return `{"fields":{"amount":{"stringValue":"AMOUNT"},"category":{"stringValue":"CATEGORY"},"note":{"stringValue":"NOTE"},"date":{"stringValue":"DATE"},"by":{"stringValue":"${by}"}}}`;
+}
+async function quickSheet() {
+  let k = settings().quickKey;
+  if (!k) {
+    k = [...crypto.getRandomValues(new Uint8Array(20))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    await save({ ...(S.recs.get('settings') || {}), id: 'settings', kind: 'settings', quickKey: k });
+    startInbox();
+  }
+  let by = 'a';
+  try { by = localStorage.getItem('tf_quick_by') || 'a'; } catch { /* ignore */ }
+  const n = settings().names;
+  const step = (i, html) => `<li><span class="qs-n">${i}</span><div>${html}</div></li>`;
+  const copy = (what, label) => `<button class="btn small" data-act="copy" data-what="${what}">${label}</button>`;
+  openSheet('⚡ Back Tap quick add', `
+    <div class="stack">
+      <p class="muted">You build this once per phone in Apple’s <b>Shortcuts</b> app (about 5 minutes). After that: double-tap the back of the iPhone, type the amount, pick a category, add a note if you like, and it lands here.</p>
+      <div class="field"><label class="lbl">This phone belongs to (who paid)</label>
+        <div class="seg">${[['a', n.a], ['b', n.b]].map(([w, l]) => `<label><input type="radio" name="qby" value="${w}" ${by === w ? 'checked' : ''}><span>${esc(l)}</span></label>`).join('')}</div></div>
+      <ol class="qsteps">
+        ${step(1, 'Open <b>Shortcuts</b> → <b>+</b> → name it <b>Add expense</b>.')}
+        ${step(2, 'Add <b>Ask for Input</b> → Input type <b>Number</b> → prompt <i>Amount</i>.')}
+        ${step(3, `Add <b>List</b> and paste these categories (one per line): ${copy('cats', 'Copy categories')}`)}
+        ${step(4, 'Add <b>Choose from List</b> → prompt <i>Category</i>.')}
+        ${step(5, 'Add <b>Ask for Input</b> → Input type <b>Text</b> → prompt <i>Description (optional)</i>.')}
+        ${step(6, 'Add <b>Format Date</b> → Date: <b>Current Date</b> → Date Format: <b>Custom</b> → <code>yyyy-MM-dd</code>.')}
+        ${step(7, `Add <b>Text</b> and paste this: ${copy('body', 'Copy text')}<br><span class="small muted">Then replace the words with variables (tap the word, then pick from the bar above the keyboard): <b>AMOUNT</b> → Provided Input (step 2), <b>CATEGORY</b> → Chosen Item, <b>NOTE</b> → Provided Input (step 5), <b>DATE</b> → Formatted Date.</span>`)}
+        ${step(8, `Add <b>Get Contents of URL</b> → paste the address: ${copy('url', 'Copy address')}<br><span class="small muted">Tap ▸ → Method <b>POST</b> → Headers: add <b>Content-Type</b> = <b>application/json</b> → Request Body <b>File</b> → choose <b>Text</b>.</span>`)}
+        ${step(9, 'Optional: add <b>Show Notification</b> → <i>Added to Twofold ✓</i>.')}
+        ${step(10, 'iPhone <b>Settings → Accessibility → Touch → Back Tap → Double Tap</b> → pick <b>Add expense</b>.')}
+      </ol>
+      <p class="small muted">The address contains a private key for your inbox. Only your two Twofold accounts can read the inbox, and each entry is moved into your encrypted expenses and deleted as soon as Twofold is open. Don’t share it. Avoid typing double quotes (") in the description.</p>
+      <p class="small muted">Expenses are split equally and paid by the person picked above. You can edit them in Twofold anytime.</p>
+    </div>`);
+  document.querySelectorAll('input[name="qby"]').forEach((r) => r.addEventListener('change', () => { try { localStorage.setItem('tf_quick_by', r.value); } catch { /* ignore */ } }));
+}
+
 function openVault(key) {
   S.key = key;
   S.view = 'main';
@@ -168,6 +251,7 @@ function openVault(key) {
 }
 
 function clearSession() {
+  stopInbox();
   if (S.unsub) { try { S.unsub(); } catch { /* ignore */ } }
   S.unsub = null; S.key = null; S.recs = new Map(); S.cache = new Map(); S.seq++;
   closeSheet();
@@ -1193,6 +1277,12 @@ function settingsSheet() {
       ${fb ? '<button class="btn" data-act="signout">Sign out</button>' : ''}
     </div>
 
+    <h4 class="sec">Quick add</h4>
+    <div class="stack">
+      <button class="btn" data-act="quick-setup">⚡ Add expenses with Back Tap</button>
+      <p class="small muted">Double-tap the back of your iPhone → amount, category, note → added here.</p>
+    </div>
+
     <h4 class="sec">Backup</h4>
     <div class="stack">
       <button class="btn" data-act="export">Export backup (.json)</button>
@@ -1203,7 +1293,7 @@ function settingsSheet() {
   const f = document.getElementById('settings-form');
   f.onsubmit = async (e) => {
     e.preventDefault();
-    await save({ id: 'settings', kind: 'settings', names: { a: f.a.value.trim(), b: f.b.value.trim() }, currency: f.currency.value });
+    await save({ ...(S.recs.get('settings') || {}), id: 'settings', kind: 'settings', names: { a: f.a.value.trim(), b: f.b.value.trim() }, currency: f.currency.value });
     closeSheet(); toast('Saved');
   };
   document.getElementById('import-file').onchange = (e) => importBackup(e.target.files[0]);
@@ -1476,6 +1566,14 @@ const ACT = {
   'import-shots': () => importSheet(),
   'import-save': () => saveImport(),
   'face-on': () => faceSetupSheet('pass'),
+  'quick-setup': () => quickSheet(),
+  copy: async (d) => {
+    let by = 'a';
+    try { by = localStorage.getItem('tf_quick_by') || 'a'; } catch { /* ignore */ }
+    const text = d.what === 'url' ? quickURL(settings().quickKey) : d.what === 'body' ? quickBody(by) : SHORTCUT_CATS();
+    try { await navigator.clipboard.writeText(text); toast('Copied'); }
+    catch { prompt('Copy this:', text); }
+  },
   'face-create': async () => {
     const s = S.faceSetup;
     if (!s) return faceSetupSheet('pass');

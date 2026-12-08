@@ -32,6 +32,19 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
     }
 
+    // Quick add (Back Tap shortcut): anyone holding the private inbox address can drop an
+    // entry in; only your two accounts can read it, and Twofold deletes it once moved in.
+    match /inbox/{box}/entries/{id} {
+      allow create: if box.size() >= 32
+        && request.resource.data.keys().hasOnly(['amount', 'category', 'note', 'date', 'by'])
+        && request.resource.data.amount is string && request.resource.data.amount.size() < 20
+        && request.resource.data.category is string && request.resource.data.category.size() < 60
+        && (!('note' in request.resource.data) || (request.resource.data.note is string && request.resource.data.note.size() < 500))
+        && (!('date' in request.resource.data) || (request.resource.data.date is string && request.resource.data.date.size() < 20))
+        && (!('by' in request.resource.data) || request.resource.data.by in ['a', 'b']);
+      allow read, delete: if isUs();
+    }
+
     // Twofold Trips vaults: no accounts. Each vault's ID and key come from its name + passphrase
     // on the phone; the ID can't be guessed and every value is encrypted before upload.
     match /vaults/{vault} {
