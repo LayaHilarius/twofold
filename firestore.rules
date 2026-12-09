@@ -81,6 +81,12 @@ service cloud.firestore {
     }
 
     // Everything else is closed.
+    // Zusammen (/together/) — open shared app for two, no login by design.
+    match /together/{id} {
+      allow read, delete: if id.size() <= 40;
+      allow create, update: if id.size() <= 40 && request.resource.data.keys().size() <= 60;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }
