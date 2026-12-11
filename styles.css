@@ -283,3 +283,11 @@ h4.sec { margin: 22px 0 10px; }
 .qsteps li .btn.small { margin-top: 6px; }
 .qs-n { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 700; display: grid; place-items: center; }
 .qsteps code { font-size: 13px; background: var(--soft); padding: 1px 6px; border-radius: 6px; }
+
+/* trip spending filters */
+.tf .chips { padding-bottom: 8px; }
+.tf { margin-bottom: 4px; }
+.subsec { font-size: 15px; font-weight: 600; margin: 16px 4px 8px; }
+.daybar { width: 100%; border-radius: 10px; padding: 6px 8px; margin: 0 -8px; width: calc(100% + 16px); }
+.daybar.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.daybar.on .bar-label span:first-child { font-weight: 700; }

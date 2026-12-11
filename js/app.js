@@ -10,6 +10,7 @@ const S = {
   store: null, user: null, meta: null, key: null, remembered: false,
   recs: new Map(), cache: new Map(), seq: 0, unsub: null, view: 'boot',
   tab: 'home', month: monthOf(today()), tripId: null, owner: 'all',
+  tf: { tripId: null, days: [], cats: [], who: 'all', from: '', to: '' },
   hiddenAt: 0,
 };
 
@@ -789,6 +790,125 @@ function tripMoneyCard(t) {
     </section>`;
 }
 
+
+/* Trip spending filters: pick days (or a date range), categories and whose share */
+function tripFilter(t) {
+  if (S.tf.tripId !== t.id) S.tf = { tripId: t.id, days: [], cats: [], who: 'all', from: '', to: '' };
+  return S.tf;
+}
+function tripDays(t) {
+  if (!t.start) return [];
+  const end = t.end && t.end >= t.start ? t.end : t.start;
+  const out = []; let d = t.start;
+  while (d <= end && out.length < 31) { out.push(d); d = addDaysStr(d, 1); }
+  return out;
+}
+function addDaysStr(s, n) { const d = parseDate(s); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function dayKey(t, date) {
+  if (t.start && date < t.start) return 'before';
+  const end = t.end && t.end >= t.start ? t.end : t.start;
+  if (end && date > end) return 'after';
+  return date;
+}
+function whoAmt(e, who) { return who === 'a' ? shareA(e) : who === 'b' ? num(e.amount) - shareA(e) : num(e.amount); }
+function tripFiltered(t, exp, { ignoreDays = false } = {}) {
+  const f = tripFilter(t);
+  return exp.filter((e) => {
+    if (f.cats.length && !f.cats.includes(e.category)) return false;
+    if (f.who !== 'all' && whoAmt(e, f.who) <= 0) return false;
+    if (ignoreDays) return true;
+    if (f.from && (e.date || '') < f.from) return false;
+    if (f.to && (e.date || '') > f.to) return false;
+    if (f.days.length && !f.days.includes(dayKey(t, e.date || ''))) return false;
+    return true;
+  });
+}
+function tripSpendFilters(t, exp) {
+  const f = tripFilter(t); const n = settings().names;
+  const days = tripDays(t);
+  const keys = new Set(exp.map((e) => dayKey(t, e.date || '')));
+  const dayChips = [
+    ...(keys.has('before') ? [['before', 'Before trip']] : []),
+    ...days.map((d, i) => [d, `Day ${i + 1} · ${fmtDate(d)}`]),
+    ...(keys.has('after') ? [['after', 'After trip']] : []),
+  ];
+  // spent dates outside the trip days that aren't before/after (trip has no dates)
+  if (!t.start) [...new Set(exp.map((e) => e.date).filter(Boolean))].sort().forEach((d) => dayChips.push([d, fmtDate(d)]));
+  const cats = [...new Set(exp.map((e) => e.category))];
+  const rangeOn = f.from || f.to;
+  const anyOn = f.days.length || f.cats.length || f.who !== 'all' || rangeOn;
+  return `
+    <div class="tf">
+      <div class="chips">
+        <button class="chip ${!f.days.length && !rangeOn ? 'on' : ''}" data-act="tf-day" data-v="">All days</button>
+        ${dayChips.map(([k, l]) => `<button class="chip ${f.days.includes(k) ? 'on' : ''}" data-act="tf-day" data-v="${k}">${esc(l)}</button>`).join('')}
+        <button class="chip ${rangeOn ? 'on' : ''}" data-act="tf-range" data-id="${t.id}">📅 ${rangeOn ? `${f.from ? fmtDate(f.from) : '…'} – ${f.to ? fmtDate(f.to) : '…'}` : 'Date range'}</button>
+      </div>
+      ${cats.length > 1 ? `<div class="chips">
+        <button class="chip ${!f.cats.length ? 'on' : ''}" data-act="tf-cat" data-v="">All categories</button>
+        ${cats.map((c) => `<button class="chip ${f.cats.includes(c) ? 'on' : ''}" data-act="tf-cat" data-v="${c}">${catOf(c)[2]} ${esc(catOf(c)[1])}</button>`).join('')}
+      </div>` : ''}
+      <div class="chips">
+        ${[['all', 'Both of us'], ['a', `${n.a}’s share`], ['b', `${n.b}’s share`]].map(([k, l]) => `<button class="chip ${f.who === k ? 'on' : ''}" data-act="tf-who" data-v="${k}">${esc(l)}</button>`).join('')}
+        ${anyOn ? '<button class="chip" data-act="tf-clear">✕ Clear filters</button>' : ''}
+      </div>
+    </div>`;
+}
+
+function tripSpentBlock(t, exp) {
+  const f = tripFilter(t); const n = settings().names;
+  const sel = tripFiltered(t, exp);
+  const amt = (e) => whoAmt(e, f.who);
+  const total = sum(sel, amt);
+  const aShare = sum(sel, shareA);
+  // per-day totals (category/person filters applied, all days shown so you can compare)
+  const perDay = {};
+  tripFiltered(t, exp, { ignoreDays: true }).forEach((e) => { const k = dayKey(t, e.date || ''); perDay[k] = (perDay[k] || 0) + amt(e); });
+  const days = tripDays(t);
+  const dayRows = [
+    ...(perDay.before ? [['before', 'Before trip', perDay.before]] : []),
+    ...days.map((d, i) => [d, `Day ${i + 1} · ${fmtDate(d)}`, perDay[d] || 0]),
+    ...(perDay.after ? [['after', 'After trip', perDay.after]] : []),
+    ...(!t.start ? Object.entries(perDay).sort().map(([d, v]) => [d, fmtDate(d) || 'No date', v]) : []),
+  ];
+  const maxDay = Math.max(1, ...dayRows.map((r) => r[2]));
+  const tripDaysSpent = dayRows.filter((r) => r[0] !== 'before' && r[0] !== 'after' && r[2] > 0);
+  const onTrip = sum(tripDaysSpent, (r) => r[2]);
+  const byCat = {};
+  sel.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + amt(e); });
+  const cats = Object.entries(byCat).sort((x, y) => y[1] - x[1]);
+  const maxCat = cats.length ? cats[0][1] : 1;
+  const groups = [];
+  [...sel].sort(sortByDateDesc).forEach((it) => { const g = groups[groups.length - 1]; if (g && g.date === it.date) g.items.push(it); else groups.push({ date: it.date, items: [it] }); });
+  const filtered = sel.length !== exp.length || f.who !== 'all';
+  const label = f.days.length === 1 ? (dayRows.find((r) => r[0] === f.days[0]) || [0, 'Selected day'])[1]
+    : f.days.length > 1 ? `${f.days.length} days selected` : (f.from || f.to) ? `${f.from ? fmtDate(f.from) : 'Start'} – ${f.to ? fmtDate(f.to) : 'now'}` : 'Whole trip';
+  const nDays = f.from && f.to ? Math.round((parseDate(f.to) - parseDate(f.from)) / 86400000) + 1 : f.days.filter((d) => d !== 'before' && d !== 'after').length;
+  return `
+    ${tripSpendFilters(t, exp)}
+    <section class="card">
+      <p class="eyebrow">${esc(label)}${f.who !== 'all' ? ` · ${esc(f.who === 'a' ? n.a : n.b)}’s share` : ''}${f.cats.length ? ` · ${f.cats.map((c) => catOf(c)[1]).join(', ')}` : ''}</p>
+      <p class="huge">${money(total)}</p>
+      <p class="muted small">${sel.length} expense${sel.length === 1 ? '' : 's'}${nDays > 1 ? ` · ${money(total / nDays)} a day on average` : !f.days.length && tripDaysSpent.length > 1 && !(f.from || f.to) ? ` · ${money(onTrip / tripDaysSpent.length)} a day on the trip` : ''}</p>
+      ${f.who === 'all' && total ? `<div class="split">
+        <div><span class="muted small">${dot('a')}${esc(n.a)}’s share</span><b>${money(aShare)}</b></div>
+        <div><span class="muted small">${dot('b')}${esc(n.b)}’s share</span><b>${money(total - aShare)}</b></div>
+      </div>` : ''}
+    </section>
+    ${dayRows.length > 1 ? `<h3 class="subsec">Per day <span class="muted small">· tap a day to pick it</span></h3>
+    <section class="card">${dayRows.map(([k, l, v]) => `
+      <button class="bar-row plain daybar ${f.days.includes(k) ? 'on' : ''}" data-act="tf-day" data-v="${k}">
+        <span class="grow"><span class="bar-label"><span>${esc(l)}</span><span>${money(v)}</span></span>
+        <span class="bar"><span style="width:${v ? Math.max(3, (v / maxDay) * 100) : 0}%"></span></span></span></button>`).join('')}
+    </section>` : ''}
+    ${cats.length > 1 ? `<h3 class="subsec">By category</h3><section class="card">${cats.map(([k, v]) => { const c = catOf(k);
+      return `<div class="bar-row"><span class="emoji sm">${c[2]}</span><span class="grow"><span class="bar-label"><span>${c[1]}</span><span>${money(v)}</span></span>
+        <span class="bar"><span style="width:${Math.max(3, (v / maxCat) * 100)}%"></span></span></span></div>`; }).join('')}</section>` : ''}
+    ${groups.length ? groups.map((g) => `<p class="day">${g.date ? fmtDate(g.date) : 'No date'} <span class="muted">· ${money(sum(g.items, amt))}</span></p>
+      <section class="card list">${g.items.map(expenseRow).join('')}</section>`).join('')
+      : empty(filtered ? 'Nothing matches these filters' : 'Nothing spent yet', filtered ? 'Try another day or clear the filters.' : '')}`;
+}
+
 function tripMoneySections(t, exp) {
   const n = settings().names;
   const planned = [...(t.planned || [])].sort((a, b) => (a.date || '9').localeCompare(b.date || '9'));
@@ -797,7 +917,7 @@ function tripMoneySections(t, exp) {
   const byB = sum(savings.filter((x) => x.by === 'b'), (x) => num(x.amount));
   return `
     <h2 class="sec">Already spent <span class="sec-amt">${money(sum(exp, (e) => num(e.amount)))}</span></h2>
-    ${exp.length ? `<section class="card list">${exp.map(expenseRow).join('')}</section>` : empty('Nothing spent yet', 'Bookings, advances, shopping for the trip…')}
+    ${exp.length ? tripSpentBlock(t, exp) : empty('Nothing spent yet', 'Bookings, advances, shopping for the trip…')}
     <button class="btn wide" data-act="add-trip-expense" data-id="${t.id}">+ Add expense</button>
 
     <h2 class="sec">Savings <span class="sec-amt">${money(byA + byB)}</span></h2>
@@ -1548,6 +1668,23 @@ const ACT = {
   'fund-edit': (d) => { const g = S.recs.get(d.id); const it = g && (g.funding || []).find((x) => x.id === d.fid); if (it) fundForm(g, it.type, it); },
   month: (d) => { S.month = shiftMonth(S.month, Number(d.by)); renderMain(); },
   owner: (d) => { S.owner = d.owner; renderMain(); },
+  'tf-day': (d) => {
+    const f = S.tf; f.from = ''; f.to = '';
+    if (!d.v) f.days = []; else f.days = f.days.includes(d.v) ? f.days.filter((x) => x !== d.v) : [...f.days, d.v];
+    renderMain();
+  },
+  'tf-cat': (d) => { const f = S.tf; if (!d.v) f.cats = []; else f.cats = f.cats.includes(d.v) ? f.cats.filter((x) => x !== d.v) : [...f.cats, d.v]; renderMain(); },
+  'tf-who': (d) => { S.tf.who = d.v; renderMain(); },
+  'tf-clear': () => { S.tf = { ...S.tf, days: [], cats: [], who: 'all', from: '', to: '' }; renderMain(); },
+  'tf-range': (d) => {
+    const t = S.recs.get(d.id);
+    formSheet({
+      title: 'Pick dates', values: { from: S.tf.from || (t && t.start) || '', to: S.tf.to || (t && t.end) || '' },
+      fields: [{ name: 'from', label: 'From', type: 'date' }, { name: 'to', label: 'To', type: 'date' }],
+      submit: 'Show',
+      onSubmit: (v) => { S.tf.days = []; S.tf.from = v.from || ''; S.tf.to = v.to || ''; if (S.tf.from && S.tf.to && S.tf.from > S.tf.to) [S.tf.from, S.tf.to] = [S.tf.to, S.tf.from]; renderMain(); },
+    });
+  },
   settings: () => settingsSheet(),
   settle: () => settleForm(),
   'close-sheet': () => closeSheet(),
