@@ -19,7 +19,7 @@ const ABHI_EXTRA = [['qbank', 'QBank / MCQs'], ['test', 'Grand test'], ['revisio
 
 const S = {
   col: null, recs: new Map(), loaded: false, me: null, tab: 'today', studyWho: null,
-  inSession: false, pending: false, celebrated: new Set(), lastHugSeen: 0, presenceTimer: null,
+  inSession: false, unsub: null, retry: null, lastSnap: 0, err: null, pending: false, celebrated: new Set(), lastHugSeen: 0, presenceTimer: null,
 };
 const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet');
@@ -53,6 +53,7 @@ function toast(msg) {
   clearTimeout(toast.t); toast.t = setTimeout(() => $toast.classList.remove('show'), 2800);
 }
 function save(id, fields) {
+  applyLocal(id, fields);
   return S.col.patch(id, fields).catch((e) => { console.warn(e); toast('Could not save — check your internet'); });
 }
 
@@ -194,17 +195,39 @@ async function boot() {
     let store;
     if (FIREBASE_CONFIG) { store = new FirebaseStore(FIREBASE_CONFIG); await store.init(); } else { store = new LocalStore(); }
     S.col = store.col('together');
-    S.col.subscribe((list) => {
-      S.recs = new Map(list.map((r) => [r.id, r]));
-      S.loaded = true;
-      afterData();
-      render();
-      const a = document.activeElement;
-      if (S.sheetFor && !(a && $sheet.contains(a) && /^(TEXTAREA|SELECT)$|^INPUT$/.test(a.tagName) && !/checkbox|radio/.test(a.type))) refreshSheet();
-    }, (e) => { console.warn(e); S.loaded = true; S.err = e && e.code; render(); });
+    listen();
+    // iPhone pauses home-screen apps in the background; reconnect when it comes back
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (S.err || Date.now() - S.lastSnap > 60000)) listen(); });
   } catch (e) { console.warn(e); S.err = 'offline'; render(); }
   setInterval(tick, 1000);
   setInterval(() => render(), 30000);
+}
+function onList(list) {
+  S.recs = new Map(list.map((r) => [r.id, r]));
+  S.loaded = true; S.err = null; S.lastSnap = Date.now();
+  afterData();
+  render();
+  const a = document.activeElement;
+  if (S.sheetFor && !(a && $sheet.contains(a) && /^(TEXTAREA|SELECT)$|^INPUT$/.test(a.tagName) && !/checkbox|radio/.test(a.type))) refreshSheet();
+}
+function listen() {
+  if (S.unsub) { try { S.unsub(); } catch { /* */ } }
+  clearTimeout(S.retry);
+  S.unsub = S.col.subscribe(onList, (e) => {
+    console.warn(e); S.loaded = true; S.err = (e && e.code) || 'error'; render();
+    S.retry = setTimeout(listen, S.err === 'permission-denied' ? 30000 : 5000); // keep trying
+  });
+}
+// Firestore-style merge: nested objects merge, arrays and plain values replace
+function merge(a, b) {
+  const out = { ...(a || {}) };
+  for (const [k, v] of Object.entries(b)) out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? merge(out[k], v) : v;
+  return out;
+}
+// Show a change on this phone straight away; the server copy replaces it when it arrives
+function applyLocal(id, fields, replace) {
+  S.recs.set(id, replace ? { ...fields, id } : merge(S.recs.get(id) || { id }, fields));
+  afterData(); render();
 }
 function afterData() {
   // thinking-of-you from partner
@@ -244,6 +267,7 @@ function view() {
         <div><div class="kicker">${greeting()}</div><h1 class="serif">${{ today: 'Zusammen', german: 'Deutsch', study: 'Study', care: 'Care' }[S.tab]}</h1></div>
         <button class="avatar ${S.me}" data-act="settings" aria-label="Settings">${NAMES[S.me][0]}</button>
       </header>
+      ${S.err ? `<p class="warn">${S.err === 'permission-denied' ? '⚠️ Not syncing: the Firebase rules need updating (see the rules Claude gave you).' : '⚠️ Not syncing right now — check your internet. Retrying…'}</p>` : ''}
       ${body}
     </div>
     <nav class="tabs">${[['today', '🏠', 'Today'], ['german', '🇩🇪', 'German'], ['study', '📚', 'Study'], ['care', '💊', 'Care']].map(([k, i, l]) =>
@@ -498,6 +522,7 @@ function startSession() {
     stats: { laya: { ok: 0, no: 0 }, abhi: { ok: 0, no: 0 } }, first: {}, slips: { laya: 0, abhi: 0 },
     presence: { [S.me]: Date.now() }, saved: false, newCount: steps.find((x) => x.k === 'learn')?.items.length || 0,
   };
+  applyLocal('session', s, true);
   S.col.put(s).catch(() => toast('Could not start — check your internet'));
   S.inSession = true; startPresence(); render();
 }
