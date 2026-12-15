@@ -255,3 +255,7 @@ details summary { cursor: pointer; padding: 6px 0; }
 .gloss.small .gw { padding: 3px 6px; background: var(--card); min-width: 0; }
 .gloss.small .gw b { font-size: 13px; } .gloss.small .gw i { font-size: 11px; }
 .example { display: flex; flex-direction: column; gap: 8px; }
+.s-card.pattern { justify-content: flex-start; }
+.rule { font-size: 16px; line-height: 1.5; background: color-mix(in srgb, var(--accent) 10%, transparent); padding: 12px 14px; border-radius: 14px; }
+.make { background: var(--soft); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }
+.make p { font-weight: 600; }

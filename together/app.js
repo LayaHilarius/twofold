@@ -6,6 +6,7 @@ import { FIREBASE_CONFIG } from '../js/config.js';
 import { LocalStore, FirebaseStore } from '../js/store.js';
 import { STAGES, UNITS, PHRASES, PHRASE, dialogueOf, stageUnits } from './german.js';
 import { gloss, baseWords } from './words.js';
+import { PATTERNS } from './patterns.js';
 import { SUBJECTS, EXAM_DEFAULT, SOURCE_NOTE, marks } from './neet.js';
 
 const NAMES = { laya: 'Laya', abhi: 'Abhi' };
@@ -466,6 +467,8 @@ function unitSheet(id) {
     ${unitStatus(u).learned ? `<button class="btn primary wide" data-act="redo" data-v="${u.id}">🔁 Redo this unit together, word by word</button>` : ''}
     <div class="plist">${PHRASES.filter((p) => p.unit === id).map((p) => { const c = g.cards[p.id];
       return `<button class="phrase" data-act="say" data-v="${esc(p.de)}"><span class="de">${esc(p.de)}</span><span class="en">${esc(p.en)}</span>${glossHtml(p.de, 'small')}${c ? `<span class="lvl">${'●'.repeat(Math.min(c.lvl, 6))}${'○'.repeat(6 - Math.min(c.lvl, 6))}</span>` : ''}</button>`; }).join('')}</div>
+    ${PATTERNS[id] ? `<h4 class="h2 mt">💡 ${esc(PATTERNS[id].title)}</h4><p class="small">${esc(PATTERNS[id].rule)}</p>
+    <div class="plist">${PATTERNS[id].ex.map((x) => { const [de, en] = x.split('|'); return `<div class="phrase"><span class="de">${esc(de)}</span><span class="en">${esc(en)}</span></div>`; }).join('')}</div>` : ''}
     <h4 class="h2 mt">Role-play</h4>
     <div class="plist">${dl.map((l) => `<button class="phrase" data-act="say" data-v="${esc(l.de)}"><span class="who">${l.who}</span><span class="de">${esc(l.de)}</span><span class="en">${esc(l.en)}</span></button>`).join('')}</div>
     <h4 class="h2 mt">Free talk: ${esc(u.talk.topic)}</h4>
@@ -500,8 +503,10 @@ function buildRedo(units, mins) {
   const ids = PHRASES.filter((p) => units.includes(p.unit)).map((p) => p.id);
   const steps = [
     { k: 'words', items: wordsFor(ids, 0) },
+    { k: 'pattern', items: units.filter((u) => PATTERNS[u]).map(String) },
     { k: 'learn', items: ids },
     { k: 'test', items: shuffle(ids) },
+    { k: 'listen', items: shuffle(ids).slice(0, 8) },
   ];
   const rp = [];
   for (const u of units) for (const swap of [0, 1]) dialogueOf(u).forEach((_, i) => rp.push(`${u}:${i}:${swap}`));
@@ -542,8 +547,11 @@ function buildSession(mins) {
     if (fresh.length) {
       const w = wordsFor(fresh, Math.min(...fresh.map((id) => PHRASE[id].unit)));
       if (w.length) steps.push({ k: 'words', items: w });
+      const pu = [...new Set(fresh.map((id) => PHRASE[id].unit))].filter((u) => PATTERNS[u]).map(String);
+      if (pu.length) steps.push({ k: 'pattern', items: pu });
       steps.push({ k: 'learn', items: fresh });
       steps.push({ k: 'test', items: shuffle(fresh) });
+      steps.push({ k: 'listen', items: shuffle([...fresh, ...review]).slice(0, Math.max(6, Math.round(mins / 8))) });
     }
     const units = [...new Set(fresh.map((id) => PHRASE[id].unit))];
     const lastUnit = units.length ? units : [Math.max(1, ...Object.keys(cards).map((id) => PHRASE[id]?.unit || 1))];
@@ -560,6 +568,8 @@ function buildSession(mins) {
 }
 const STEP_META = {
   review: ['🔁', 'Revisit', 'Say it in German. Your partner grades.'],
+  pattern: ['💡', 'Pattern', 'One small rule — then make your own sentences out loud.'],
+  listen: ['👂', 'Listening', 'No text: listen, then say what it means in English.'],
   words: ['🔤', 'Words', 'One word at a time: what it means. Say it out loud.'],
   learn: ['🌱', 'New phrases', 'Listen, then say it out loud — twice.'],
   test: ['🎯', 'Check', 'English only now. Say it in German, partner grades.'],
@@ -635,6 +645,26 @@ function cardFor(s, step) {
     en = l.en; de = l.de;
     const prev = line > 0 ? dl[line - 1] : null;
     extra = `<div class="rp-meta small muted">Unit ${u} · ${swap ? 'Round 2 (swapped)' : 'Round 1'}</div>${prev ? `<div class="rp-prev"><span class="muted small">${prev.who === l.who ? '' : 'They said:'}</span> ${esc(prev.de)}</div>` : ''}`;
+  } else if (step.k === 'pattern') {
+    const pt = PATTERNS[+key];
+    return `<div class="s-card pattern">
+      <div class="kicker center">Unit ${key}</div>
+      <h3 class="serif center">${esc(pt.title)}</h3>
+      <p class="rule">${esc(pt.rule)}</p>
+      <div class="plist">${pt.ex.map((x) => { const [de, en] = x.split('|'); return `<button class="phrase" data-act="say" data-v="${esc(de.split('→').pop().split(' / ')[0])}"><span class="de">${esc(de)} 🔊</span><span class="en">${esc(en)}</span></button>`; }).join('')}</div>
+      <div class="make"><span class="kicker">Your turn — both of you</span><p>${esc(pt.make)}</p><p class="muted small">Laya first, then Abhi. The other one listens and helps fix it.</p></div>
+      <div class="s-actions"><button class="btn primary wide big" data-act="s-next" data-i="${i}" data-si="${s.si}">We both did it ✓ Next</button></div>
+    </div>`;
+  } else if (step.k === 'listen') {
+    const p = PHRASE[key]; const who1 = speakerOf(s, step, i); const mine1 = who1 === S.me;
+    const grader1 = partnerHere(s) ? !mine1 : true;
+    const c1 = `data-i="${i}" data-si="${s.si}"`;
+    return `<div class="s-card">
+      <div class="turn ${who1}">${mine1 ? '👂 Your turn — listen, then say it in English' : `👂 ${NAMES[who1]} listens and translates`}</div>
+      ${mine1 ? `<button class="btn wide big" data-act="say" data-v="${esc(p.de)}">🔊 Play it again</button>` : '<p class="muted center">It plays on their phone. You can hear it too: tap to play on yours.</p><button class="btn wide" data-act="say" data-v="' + esc(p.de) + '">🔊 Play here</button>'}
+      ${s.reveal ? `<div class="big-de reveal">${esc(p.de)}</div><div class="big-en">${esc(p.en)}</div>${glossHtml(p.de)}` : `<button class="btn wide big" data-act="s-reveal" ${c1}>Show what it was</button>`}
+      <div class="s-actions">${s.reveal && grader1 ? `<button class="btn big no" data-act="s-grade" data-ok="0" ${c1}>✗ Not yet</button><button class="btn big yes" data-act="s-grade" data-ok="1" ${c1}>✓ Understood</button>` : s.reveal ? `<p class="muted small center">${NAMES[OTHER[who1]]} is grading…</p>` : ''}</div>
+    </div>`;
   } else if (step.k === 'words') {
     const [word, m, pid] = key.split('|'); const ex = PHRASE[pid];
     const who0 = speakerOf(s, step, i); const mine0 = who0 === S.me;
@@ -742,7 +772,8 @@ function grade(ok, fromI, fromSi) {
   } else {
     // spaced revisits
     const c = german().cards[id];
-    if (step.k === 'speed') { if (!ok && c) save('german', { cards: { [id]: { ...c, lvl: 0, due: addDays(today(), 1), no: (c.no || 0) + 1 } } }); }
+    if (step.k === 'listen') { /* comprehension practice: counts in today’s score only */ }
+    else if (step.k === 'speed') { if (!ok && c) save('german', { cards: { [id]: { ...c, lvl: 0, due: addDays(today(), 1), no: (c.no || 0) + 1 } } }); }
     else {
       const cur = c || { lvl: 0, ok: 0, no: 0 };
       const firstTry = (s.first || {})[`${s.si}:${id}`] === undefined;
@@ -773,7 +804,7 @@ let lastSpoken = '';
 function autoSpeak() {
   // On each new learn card, the speaker's phone plays the German once (the other phone hears it through the call)
   const s = S.inSession && session(); if (!s) return;
-  const step = s.steps[s.si]; if (!step || step.k !== 'learn') return;
+  const step = s.steps[s.si]; if (!step || (step.k !== 'learn' && step.k !== 'listen')) return;
   const key = `${s.sid}:${s.si}:${s.i}`; if (key === lastSpoken) return;
   lastSpoken = key;
   if (speakerOf(s, step, s.i) === S.me && step.items[s.i]) speak(PHRASE[step.items[s.i]].de);
