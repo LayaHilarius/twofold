@@ -5,6 +5,7 @@
 import { FIREBASE_CONFIG } from '../js/config.js';
 import { LocalStore, FirebaseStore } from '../js/store.js';
 import { STAGES, UNITS, PHRASES, PHRASE, dialogueOf, stageUnits } from './german.js';
+import { gloss, baseWords } from './words.js';
 import { SUBJECTS, EXAM_DEFAULT, SOURCE_NOTE, marks } from './neet.js';
 
 const NAMES = { laya: 'Laya', abhi: 'Abhi' };
@@ -399,12 +400,12 @@ function germanTodayCard() {
   } else if (d.skip) {
     main = `<div class="done-line">😴 Rest day — your streak is safe.</div><button class="btn wide" data-act="plan" data-v="${settings().germanMinutes}">Actually, let’s learn</button>`;
   } else {
-    main = `<button class="btn primary wide big" data-act="start">▶ Start today’s session · ${fmtMins(plan)}</button>`;
+    main = `<button class="btn primary wide big" data-act="start">▶ ${isRedoToday() ? 'Start: Day 1 again, word by word' : `Start today’s session · ${fmtMins(plan)}`}</button>`;
   }
   const due = dueCount();
   return `<section class="card german">
     <div class="row between"><h2 class="h2">German today</h2><span class="pill">🔥 ${germanStreak()} day${germanStreak() === 1 ? '' : 's'}</span></div>
-    <p class="muted small">${nextLessonText()}${due ? ` · ${due} to revisit` : ''}</p>
+    <p class="muted small">${isRedoToday() ? `<b>Day ${courseDay() - 1} again</b> · Unit ${learnedUnits().join(', ')} word by word — what each word means` : (d.done && d.redo ? `<b>Day ${courseDay() - 1} again ✓</b> · tomorrow: ${nextLessonText().replace('Next: ', '')}` : `<b>Day ${courseDay()}</b> · ${nextLessonText()}`)}${due && !isRedoToday() ? ` · ${due} to revisit` : ''}</p>
     <div class="chips">
       ${PLAN_CHOICES.map((m) => `<button class="chip ${!d.skip && plan === m ? 'on' : ''}" data-act="plan" data-v="${m}">${fmtMins(m)}</button>`).join('')}
       <button class="chip ${d.skip ? 'on' : ''}" data-act="skip">Skip today</button>
@@ -461,16 +462,58 @@ function unitSheet(id) {
   const dl = dialogueOf(id);
   openSheet(`Unit ${u.id}`, `
     <h3 class="serif">${esc(u.title)}</h3>
-    <p class="muted small">Tap a phrase to hear it.</p>
+    <p class="muted small">Tap a phrase to hear it. Under each phrase: what every word means.</p>
+    ${unitStatus(u).learned ? `<button class="btn primary wide" data-act="redo" data-v="${u.id}">🔁 Redo this unit together, word by word</button>` : ''}
     <div class="plist">${PHRASES.filter((p) => p.unit === id).map((p) => { const c = g.cards[p.id];
-      return `<button class="phrase" data-act="say" data-v="${esc(p.de)}"><span class="de">${esc(p.de)}</span><span class="en">${esc(p.en)}</span>${c ? `<span class="lvl">${'●'.repeat(Math.min(c.lvl, 6))}${'○'.repeat(6 - Math.min(c.lvl, 6))}</span>` : ''}</button>`; }).join('')}</div>
+      return `<button class="phrase" data-act="say" data-v="${esc(p.de)}"><span class="de">${esc(p.de)}</span><span class="en">${esc(p.en)}</span>${glossHtml(p.de, 'small')}${c ? `<span class="lvl">${'●'.repeat(Math.min(c.lvl, 6))}${'○'.repeat(6 - Math.min(c.lvl, 6))}</span>` : ''}</button>`; }).join('')}</div>
     <h4 class="h2 mt">Role-play</h4>
     <div class="plist">${dl.map((l) => `<button class="phrase" data-act="say" data-v="${esc(l.de)}"><span class="who">${l.who}</span><span class="de">${esc(l.de)}</span><span class="en">${esc(l.en)}</span></button>`).join('')}</div>
     <h4 class="h2 mt">Free talk: ${esc(u.talk.topic)}</h4>
     <ul class="small">${u.talk.prompts.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`);
 }
 
+/* ---------------- word meanings */
+// Each German word with what it means underneath, e.g.  Ich | heiße | Laya  →  I | am called | Laya
+function glossHtml(de, cls = '') {
+  return `<div class="gloss ${cls}">${gloss(de).map((g) => `<span class="gw"><b>${esc(g.w)}</b><i>${esc(g.m.replace(/\s*\(.*\)$/, '') || '·')}</i>${g.base ? `<u>${esc(g.base)}</u>` : ''}</span>`).join('')}</div>`;
+}
+// Dictionary words of some phrases, first time each appears, with an example phrase
+function wordsFor(ids, skipKnownBefore) {
+  const known = new Set();
+  if (skipKnownBefore) PHRASES.filter((p) => p.unit < skipKnownBefore).forEach((p) => baseWords(p.de).forEach((b) => known.add(b.key)));
+  const out = []; const seen = new Set();
+  for (const id of ids) {
+    const p = PHRASE[id];
+    for (const b of baseWords(p.de)) {
+      if (seen.has(b.key) || known.has(b.key)) continue;
+      seen.add(b.key);
+      out.push(`${b.word}|${b.m}|${id}`);
+    }
+  }
+  return out;
+}
+// The day we redo Day 1, focusing on what each word means
+const REDO_DAY = '2026-12-16';
+
 /* ---------------- Learn-together session */
+function buildRedo(units, mins) {
+  const ids = PHRASES.filter((p) => units.includes(p.unit)).map((p) => p.id);
+  const steps = [
+    { k: 'words', items: wordsFor(ids, 0) },
+    { k: 'learn', items: ids },
+    { k: 'test', items: shuffle(ids) },
+  ];
+  const rp = [];
+  for (const u of units) for (const swap of [0, 1]) dialogueOf(u).forEach((_, i) => rp.push(`${u}:${i}:${swap}`));
+  steps.push({ k: 'roleplay', items: rp });
+  steps.push({ k: 'speed', items: shuffle(ids).slice(0, 12) });
+  steps.push({ k: 'talk', mins: Math.max(5, Math.round(mins * 0.15)), unit: units[units.length - 1] });
+  steps.push({ k: 'summary', items: [] });
+  return steps;
+}
+function learnedUnits() { const c = german().cards; return [...new Set(Object.keys(c).map((id) => PHRASE[id]?.unit).filter(Boolean))].sort((a, b) => a - b); }
+function isRedoToday() { const d = german().days[today()] || {}; return today() === REDO_DAY && !d.done && learnedUnits().length > 0; }
+function courseDay() { const days = german().days; return Object.entries(days).filter(([d, x]) => x && x.done && !x.redo && d < today()).length + 1; }
 function buildSession(mins) {
   const g = german(); const t = today();
   const cards = g.cards;
@@ -497,6 +540,8 @@ function buildSession(mins) {
   } else {
     if (review.length) steps.push({ k: 'review', items: review });
     if (fresh.length) {
+      const w = wordsFor(fresh, Math.min(...fresh.map((id) => PHRASE[id].unit)));
+      if (w.length) steps.push({ k: 'words', items: w });
       steps.push({ k: 'learn', items: fresh });
       steps.push({ k: 'test', items: shuffle(fresh) });
     }
@@ -515,6 +560,7 @@ function buildSession(mins) {
 }
 const STEP_META = {
   review: ['🔁', 'Revisit', 'Say it in German. Your partner grades.'],
+  words: ['🔤', 'Words', 'One word at a time: what it means. Say it out loud.'],
   learn: ['🌱', 'New phrases', 'Listen, then say it out loud — twice.'],
   test: ['🎯', 'Check', 'English only now. Say it in German, partner grades.'],
   roleplay: ['🎭', 'Role-play', 'Read your line in German. Then swap roles.'],
@@ -523,14 +569,15 @@ const STEP_META = {
   milestone: ['🏁', 'Milestone check', 'One try each. 80% unlocks the next stage.'],
   summary: ['🎉', 'Done', ''],
 };
-function startSession() {
+function startSession(redoUnits) {
   const mins = planToday() || settings().germanMinutes;
-  const steps = buildSession(mins);
+  const redo = Array.isArray(redoUnits) ? redoUnits : isRedoToday() ? learnedUnits() : null;
+  const steps = redo ? buildRedo(redo, mins) : buildSession(mins);
   const s = {
     id: 'session', active: true, sid: newId(), by: S.me, date: today(), startedAt: Date.now(), plan: mins,
     steps, si: 0, i: 0, reveal: false, timerEnd: stepTimer(steps[0], Date.now()),
     stats: { laya: { ok: 0, no: 0 }, abhi: { ok: 0, no: 0 } }, first: {}, slips: { laya: 0, abhi: 0 },
-    presence: { [S.me]: Date.now() }, saved: false, newCount: steps.find((x) => x.k === 'learn')?.items.length || 0,
+    presence: { [S.me]: Date.now() }, saved: false, redo: redo || null, newCount: redo ? 0 : steps.find((x) => x.k === 'learn')?.items.length || 0,
   };
   applyLocal('session', s, true);
   S.col.put(s).catch(() => toast('Could not start — check your internet'));
@@ -554,7 +601,8 @@ function speakerOf(s, step, i) {
 }
 function partnerHere(s) { const p = (s.presence || {})[OTHER[S.me]]; return p && Date.now() - p < 50000; }
 function sessionView() {
-  const s = session(); const step = s.steps[s.si]; const [ico, title, hint] = STEP_META[step.k];
+  const s = session(); const step = s.steps[s.si]; const [ico, title0, hint] = STEP_META[step.k];
+  const title = s.redo && step.k === 'learn' ? 'Phrases, word by word' : title0;
   const total = s.steps.length - 1;
   const elapsed = (Date.now() - s.startedAt) / 60000;
   const here = partnerHere(s);
@@ -587,6 +635,17 @@ function cardFor(s, step) {
     en = l.en; de = l.de;
     const prev = line > 0 ? dl[line - 1] : null;
     extra = `<div class="rp-meta small muted">Unit ${u} · ${swap ? 'Round 2 (swapped)' : 'Round 1'}</div>${prev ? `<div class="rp-prev"><span class="muted small">${prev.who === l.who ? '' : 'They said:'}</span> ${esc(prev.de)}</div>` : ''}`;
+  } else if (step.k === 'words') {
+    const [word, m, pid] = key.split('|'); const ex = PHRASE[pid];
+    const who0 = speakerOf(s, step, i); const mine0 = who0 === S.me;
+    return `<div class="s-card">
+      <div class="turn ${who0}">${mine0 ? '🎙️ Your turn — say the word' : `🎙️ ${NAMES[who0]} says it`}</div>
+      <div class="big-de">${esc(word)}</div>
+      <div class="big-en">${esc(m)}</div>
+      <button class="btn wide" data-act="say" data-v="${esc(word)}">🔊 Hear it</button>
+      <div class="example"><span class="kicker">In a phrase</span><button class="phrase" data-act="say" data-v="${esc(ex.de)}"><span class="de">${esc(ex.de)}</span><span class="en">${esc(ex.en)}</span></button>${glossHtml(ex.de)}</div>
+      <div class="s-actions"><button class="btn primary wide big" data-act="s-next" data-i="${i}" data-si="${s.si}">Got it ✓ Next</button></div>
+    </div>`;
   } else { const p = PHRASE[key]; en = p.en; de = p.de; }
   const turn = `<div class="turn ${who}">${mine ? '🎙️ Your turn — say it' : `🎙️ ${NAMES[who]}’s turn — listen`}</div>`;
   const grader = partnerHere(s) ? !mine : true;
@@ -595,6 +654,7 @@ function cardFor(s, step) {
   if (step.k === 'learn') {
     return `<div class="s-card">${turn}
       <div class="big-de">${esc(de)}</div><div class="big-en">${esc(en)}</div>
+      ${glossHtml(de)}
       <button class="btn wide" data-act="say" data-v="${esc(de)}">🔊 Listen again</button>
       <div class="s-actions"><button class="btn primary wide big" data-act="s-next" ${common}>Said it twice ✓ Next</button></div>
       <p class="muted small center">Speaker repeats it twice. Partner: listen and fix the sound.</p>
@@ -604,7 +664,7 @@ function cardFor(s, step) {
   return `<div class="s-card">${extra}${turn}
     <div class="big-en">${esc(en)}</div>
     ${timer}
-    ${reveal ? `<div class="big-de reveal">${esc(de)}</div><button class="btn wide" data-act="say" data-v="${esc(de)}">🔊 Hear it</button>`
+    ${reveal ? `<div class="big-de reveal">${esc(de)}</div>${glossHtml(de)}<button class="btn wide" data-act="say" data-v="${esc(de)}">🔊 Hear it</button>`
       : `<button class="btn wide big" data-act="s-reveal" ${common}>${mine ? 'Show answer' : 'Reveal answer'}</button>`}
     <div class="s-actions">
       ${graded ? (reveal && grader ? `<button class="btn big no" data-act="s-grade" data-ok="0" ${common}>✗ Not yet</button><button class="btn big yes" data-act="s-grade" data-ok="1" ${common}>✓ Got it</button>`
@@ -630,7 +690,7 @@ function summaryCard(s) {
   return `<div class="s-card center">
     <div class="logo">🎉</div>
     <h2 class="serif">Gut gemacht, ihr zwei!</h2>
-    ${ms ? `<p class="${s.msResult && s.msResult.passed ? 'okc' : 'warnc'}">${s.msResult ? (s.msResult.passed ? `🏁 Milestone passed with ${s.msResult.score}% — Stage ${ms.stage + 1} unlocked!` : `🏁 ${s.msResult.score}% — need 80%. Next session revisits the weak ones, then try again.`) : ''}</p>` : `<p>${s.newCount ? `${s.newCount} new phrases learned` : 'Revisit day'} · ${fmtMins((Date.now() - s.startedAt) / 60000)} together</p>`}
+    ${ms ? `<p class="${s.msResult && s.msResult.passed ? 'okc' : 'warnc'}">${s.msResult ? (s.msResult.passed ? `🏁 Milestone passed with ${s.msResult.score}% — Stage ${ms.stage + 1} unlocked!` : `🏁 ${s.msResult.score}% — need 80%. Next session revisits the weak ones, then try again.`) : ''}</p>` : `<p>${s.redo ? `Unit ${s.redo.join(', ')} again — now you know every word` : s.newCount ? `${s.newCount} new phrases learned` : 'Revisit day'} · ${fmtMins((Date.now() - s.startedAt) / 60000)} together</p>`}
     <div class="stats">${line('laya')}${line('abhi')}</div>
     <p class="pill big">🔥 ${germanStreak()} day streak</p>
     <button class="btn primary wide big" data-act="s-close">Close</button>
@@ -653,7 +713,7 @@ function finalize(s, patch) {
   const g = german(); const d = today();
   const mins = Math.min(240, Math.max(1, Math.round((Date.now() - s.startedAt) / 60000)));
   const prev = g.days[d] || {};
-  const gp = { days: { [d]: { done: true, skip: false, mins: (prev.done ? prev.mins || 0 : 0) + mins, plan: s.plan } } };
+  const gp = { days: { [d]: { done: true, skip: false, mins: (prev.done ? prev.mins || 0 : 0) + mins, plan: s.plan, redo: prev.done ? !!prev.redo : !!s.redo } } };
   const ms = s.steps.find((x) => x.k === 'milestone');
   const out = { saved: true };
   if (ms) {
@@ -968,7 +1028,8 @@ document.addEventListener('click', (e) => {
       if (!d.skip && skipsThisWeek() >= 2) return toast('Already 2 rest days this week — even 15 minutes keeps the streak!');
       save('german', { days: { [today()]: { skip: !d.skip } } });
     },
-    start: startSession,
+    start: () => startSession(),
+    redo: () => { closeSheet(); startSession([+v]); },
     join: () => { S.inSession = true; startPresence(); window.scrollTo(0, 0); render(); },
     leave: () => { S.inSession = false; stopPresence(); render(); },
     unit: () => { const u = UNITS.find((x) => x.id === +v); if (u.stage > german().stage) return toast(`Unlocks after the Stage ${u.stage - 1} milestone`); unitSheet(+v); },
