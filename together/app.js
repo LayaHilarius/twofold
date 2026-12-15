@@ -628,7 +628,7 @@ function sessionView() {
       <span class="small muted" data-elapsed="${s.startedAt}">${fmtMins(elapsed)}</span>
     </header>
     <div class="s-who">${['laya', 'abhi'].map((w) => { const on = w === S.me || here; return `<span class="${on ? 'here' : ''}">${on ? '●' : '○'} ${NAMES[w]}${w === S.me ? ' (you)' : here ? '' : ' — not joined yet'}</span>`; }).join('')}</div>
-    ${step.k !== 'summary' ? `<div class="s-step"><span class="kicker">${ico} ${title}</span>${step.items && step.items.length ? `<span class="muted small">${Math.min(s.i + 1, step.items.length)} / ${step.items.length}</span>` : ''}</div>
+    ${step.k !== 'summary' ? `<div class="s-step"><span class="kicker">${ico} ${title}</span><span class="row">${step.items && step.items.length ? `<span class="muted small">${Math.min(s.i + 1, step.items.length)} / ${step.items.length}</span>` : ''}${s.si > 0 || s.i > 0 ? `<button class="btn small" data-act="s-back" data-i="${s.i}" data-si="${s.si}">‹ Back</button>` : ''}</span></div>
     <p class="muted small s-hint">${hint}</p>` : ''}
     ${body}
   </div>`;
@@ -739,6 +739,17 @@ function sessionNext(fromI, fromSi, extra = {}) {
     if (s.steps[s.si + 1] && s.steps[s.si + 1].k === 'summary') Object.assign(patch, finalize(s, patch));
   }
   save('session', patch);
+}
+// Go back one card (or to the last card of the previous step). Grades already given stay.
+function sessionBack(fromI, fromSi) {
+  const s = session(); if (!s || s.si !== fromSi || s.i !== fromI) return;
+  let si = s.si; let i = s.i - 1;
+  if (i < 0) {
+    si = s.si - 1; if (si < 0) return;
+    const prev = s.steps[si];
+    i = prev.k === 'talk' ? 0 : Math.max(0, (prev.items || []).length - 1);
+  }
+  save('session', { si, i, reveal: false, timerEnd: stepTimer(s.steps[si], Date.now()) });
 }
 function finalize(s, patch) {
   const g = german(); const d = today();
@@ -1067,6 +1078,7 @@ document.addEventListener('click', (e) => {
     leave: () => { S.inSession = false; stopPresence(); render(); },
     unit: () => { const u = UNITS.find((x) => x.id === +v); if (u.stage > german().stage) return toast(`Unlocks after the Stage ${u.stage - 1} milestone`); unitSheet(+v); },
     's-next': () => sessionNext(+el.dataset.i, +el.dataset.si),
+    's-back': () => sessionBack(+el.dataset.i, +el.dataset.si),
     's-reveal': () => { const s = session(); if (s && s.i === +el.dataset.i && s.si === +el.dataset.si) save('session', { reveal: true }); },
     's-grade': () => grade(el.dataset.ok === '1', +el.dataset.i, +el.dataset.si),
     's-close': () => { save('session', { active: false }); S.inSession = false; stopPresence(); S.tab = 'german'; render(); },
