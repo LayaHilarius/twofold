@@ -205,7 +205,7 @@ async function boot() {
   setInterval(() => render(), 30000);
 }
 // Bump to wipe everything once and start fresh on both phones
-const EPOCH = 2;
+const EPOCH = 3;
 function onList(list) {
   S.recs = new Map(list.map((r) => [r.id, r]));
   if ((rec('meta').epoch || 0) < EPOCH) {
@@ -398,7 +398,7 @@ function germanTodayCard() {
     main = `<button class="btn primary wide big" data-act="join">${s.by === S.me ? 'Back to our session' : `▶ Join ${starter}’s session`}</button>
       <button class="btn wide" data-act="restart">↺ Start over${isRedoToday() ? ' — Day 1 word by word, with pattern' : ' with a new session'}</button>`;
   } else if (d.done) {
-    main = `<div class="done-line">✓ Done today · ${fmtMins(d.mins)} together. Wunderbar!</div><button class="btn wide" data-act="start">Do another round</button>`;
+    main = `<div class="done-line">✓ Done today · ${fmtMins(d.mins)} together. Wunderbar!</div>${todaysUnits().length ? `<button class="btn primary wide" data-act="revisit">🔁 Revisit today’s class (Unit ${todaysUnits().join(', ')})</button>` : ''}<button class="btn wide" data-act="start">Do another round — next phrases</button>`;
   } else if (d.skip) {
     main = `<div class="done-line">😴 Rest day — your streak is safe.</div><button class="btn wide" data-act="plan" data-v="${settings().germanMinutes}">Actually, let’s learn</button>`;
   } else {
@@ -407,7 +407,7 @@ function germanTodayCard() {
   const due = dueCount();
   return `<section class="card german">
     <div class="row between"><h2 class="h2">German today</h2><span class="pill">🔥 ${germanStreak()} day${germanStreak() === 1 ? '' : 's'}</span></div>
-    <p class="muted small">${isRedoToday() ? `<b>Day ${courseDay() - 1} again</b> · Unit ${learnedUnits().join(', ')} word by word — what each word means` : (d.done && d.redo ? `<b>Day ${courseDay() - 1} again ✓</b> · tomorrow: ${nextLessonText().replace('Next: ', '')}` : `<b>Day ${courseDay()}</b> · ${nextLessonText()}`)}${due && !isRedoToday() ? ` · ${due} to revisit` : ''}</p>
+    <p class="muted small">${isRedoToday() ? `<b>Day ${courseDay() - 1} again</b> · Unit ${learnedUnits().join(', ')} word by word — what each word means` : (d.done && d.redo ? `<b>Day ${courseDay() - 1} again ✓</b> · tomorrow: ${nextLessonText().replace('Next: ', '')}` : `<b>Day ${courseDay()}${d.done ? " ✓ done" : ""}</b> · ${nextLessonText()}`)}${due && !isRedoToday() ? ` · ${due} to revisit` : ''}</p>
     <div class="chips">
       ${PLAN_CHOICES.map((m) => `<button class="chip ${!d.skip && plan === m ? 'on' : ''}" data-act="plan" data-v="${m}">${fmtMins(m)}</button>`).join('')}
       <button class="chip ${d.skip ? 'on' : ''}" data-act="skip">Skip today</button>
@@ -440,8 +440,8 @@ function germanView() {
         <div><b>${strong}</b><span>strong (3+ revisits)</span></div>
         <div><b>${dueCount()}</b><span>due to revisit</span></div>
       </div>
-      <div class="days">${last14.map((d) => { const x = g.days[d] || {}; return `<i class="${x.done ? 'ok' : x.skip ? 'skip' : ''} ${d === today() ? 'today' : ''}" title="${d}">${parseDate(d).getDate()}</i>`; }).join('')}</div>
-      <p class="muted small center">Green = learned together · grey = rest day (max 2 a week keeps the streak)</p>
+      <div class="days">${last14.map((d) => { const x = g.days[d] || {}; return `<i class="${x.done ? 'ok' : x.skip ? 'skip' : ''} ${d === today() ? 'today' : ''}" title="${fmtDate(d)}">${x.done ? '✓' : WD[parseDate(d).getDay()][0]}</i>`; }).join('')}</div>
+      <p class="muted small center">Last 2 weeks · ✓ = learned together · grey = rest day (max 2 a week keeps the streak)</p>
     </section>
     <h2 class="h2 pad">Course map</h2>
     ${STAGES.map((stg) => {
@@ -497,7 +497,7 @@ function wordsFor(ids, skipKnownBefore) {
   return out;
 }
 // The day we redo Day 1, focusing on what each word means
-const REDO_DAY = '2026-12-16';
+const REDO_DAY = ''; // no automatic redo day
 
 /* ---------------- Learn-together session */
 function buildRedo(units, mins) {
@@ -517,6 +517,8 @@ function buildRedo(units, mins) {
   steps.push({ k: 'summary', items: [] });
   return steps;
 }
+// Units first learned today (to revisit today's class)
+function todaysUnits() { const c = german().cards; return [...new Set(Object.entries(c).filter(([, x]) => x.since === today()).map(([id]) => PHRASE[id]?.unit).filter(Boolean))].sort((a, b) => a - b); }
 function learnedUnits() { const c = german().cards; return [...new Set(Object.keys(c).map((id) => PHRASE[id]?.unit).filter(Boolean))].sort((a, b) => a - b); }
 function isRedoToday() { const d = german().days[today()] || {}; return today() === REDO_DAY && !d.done && learnedUnits().length > 0; }
 function courseDay() { const days = german().days; return Object.entries(days).filter(([d, x]) => x && x.done && !x.redo && d < today()).length + 1; }
@@ -792,7 +794,7 @@ function grade(ok, fromI, fromSi) {
       if (firstTry) {
         extra.first = { [`${s.si}:${id}`]: !!ok };
         const lvl = ok ? Math.min(6, (cur.lvl || 0) + 1) : 0;
-        save('german', { cards: { [id]: { lvl, due: addDays(today(), ok ? SRS[lvl - 1] : 1), ok: (cur.ok || 0) + (ok ? 1 : 0), no: (cur.no || 0) + (ok ? 0 : 1), seen: today() } } });
+        save('german', { cards: { [id]: { lvl, due: addDays(today(), ok ? SRS[lvl - 1] : 1), ok: (cur.ok || 0) + (ok ? 1 : 0), no: (cur.no || 0) + (ok ? 0 : 1), seen: today(), ...(c ? {} : { since: today() }) } } });
       }
       if (!ok) {
         // say it again later in this step
@@ -1072,6 +1074,7 @@ document.addEventListener('click', (e) => {
       save('german', { days: { [today()]: { skip: !d.skip } } });
     },
     start: () => startSession(),
+    revisit: () => startSession(todaysUnits()),
     restart: () => { if (!confirm('End the current session for both of you and start a fresh one?')) return; startSession(); },
     redo: () => { closeSheet(); startSession([+v]); },
     join: () => { S.inSession = true; startPresence(); window.scrollTo(0, 0); render(); },
