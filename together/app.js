@@ -202,8 +202,18 @@ async function boot() {
   setInterval(tick, 1000);
   setInterval(() => render(), 30000);
 }
+// Bump to wipe everything once and start fresh on both phones
+const EPOCH = 2;
 function onList(list) {
   S.recs = new Map(list.map((r) => [r.id, r]));
+  if ((rec('meta').epoch || 0) < EPOCH) {
+    const ids = [...S.recs.keys()];
+    ids.forEach((id) => S.col.remove(id).catch(() => {}));
+    Object.keys(localStorage).filter((k) => /^zs_(cel|hugseen)_/.test(k)).forEach((k) => localStorage.removeItem(k));
+    S.recs = new Map([['meta', { id: 'meta', epoch: EPOCH }]]);
+    S.inSession = false;
+    S.col.put({ id: 'meta', epoch: EPOCH, at: Date.now() }).catch(() => {});
+  }
   S.loaded = true; S.err = null; S.lastSnap = Date.now();
   afterData();
   render();
