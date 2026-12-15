@@ -395,7 +395,8 @@ function germanTodayCard() {
   let main;
   if (s) {
     const starter = NAMES[s.by] || 'Someone';
-    main = `<button class="btn primary wide big" data-act="join">${s.by === S.me ? 'Back to our session' : `▶ Join ${starter}’s session`}</button>`;
+    main = `<button class="btn primary wide big" data-act="join">${s.by === S.me ? 'Back to our session' : `▶ Join ${starter}’s session`}</button>
+      <button class="btn wide" data-act="restart">↺ Start over${isRedoToday() ? ' — Day 1 word by word, with pattern' : ' with a new session'}</button>`;
   } else if (d.done) {
     main = `<div class="done-line">✓ Done today · ${fmtMins(d.mins)} together. Wunderbar!</div><button class="btn wide" data-act="start">Do another round</button>`;
   } else if (d.skip) {
@@ -1060,6 +1061,7 @@ document.addEventListener('click', (e) => {
       save('german', { days: { [today()]: { skip: !d.skip } } });
     },
     start: () => startSession(),
+    restart: () => { if (!confirm('End the current session for both of you and start a fresh one?')) return; startSession(); },
     redo: () => { closeSheet(); startSession([+v]); },
     join: () => { S.inSession = true; startPresence(); window.scrollTo(0, 0); render(); },
     leave: () => { S.inSession = false; stopPresence(); render(); },
