@@ -209,10 +209,12 @@ const EPOCH = 3;
 function onList(list) {
   S.recs = new Map(list.map((r) => [r.id, r]));
   if ((rec('meta').epoch || 0) < EPOCH) {
-    const ids = [...S.recs.keys()];
+    // Epoch 3 restarts German only — study time, NEET, LeetCode, to-dos, schedules and checklists stay
+    const ids = [...S.recs.keys()].filter((id) => (rec('meta').epoch || 0) < 2 || ['german', 'session', 'hugs'].includes(id));
     ids.forEach((id) => S.col.remove(id).catch(() => {}));
     Object.keys(localStorage).filter((k) => /^zs_(cel|hugseen)_/.test(k)).forEach((k) => localStorage.removeItem(k));
-    S.recs = new Map([['meta', { id: 'meta', epoch: EPOCH }]]);
+    ids.forEach((id) => S.recs.delete(id));
+    S.recs.set('meta', { id: 'meta', epoch: EPOCH });
     S.inSession = false;
     S.col.put({ id: 'meta', epoch: EPOCH, at: Date.now() }).catch(() => {});
   }
