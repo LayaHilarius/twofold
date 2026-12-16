@@ -8,6 +8,7 @@ import { STAGES, UNITS, PHRASES, PHRASE, dialogueOf, stageUnits } from './german
 import { gloss, baseWords } from './words.js';
 import { PATTERNS } from './patterns.js';
 import { SUBJECTS, EXAM_DEFAULT, SOURCE_NOTE, marks } from './neet.js';
+import { createNotes } from './notes.js';
 
 const NAMES = { laya: 'Laya', abhi: 'Abhi' };
 const OTHER = { laya: 'abhi', abhi: 'laya' };
@@ -98,6 +99,7 @@ function logs() {
   for (const [id, r] of S.recs) if (id.startsWith('log-') && r.entries) for (const [eid, e] of Object.entries(r.entries)) if (e && !e.del) out.push({ eid, mid: id, ...e });
   return out;
 }
+let NOTES = null; // created after the helpers below
 const items = (prefix) => [...S.recs.entries()].filter(([id, r]) => id.startsWith(prefix) && !r.del).map(([id, r]) => ({ ...r, id }));
 
 function minsOn(who, date, withLive = true) {
@@ -120,6 +122,8 @@ function germanStreak() {
 }
 function skipsThisWeek() { const days = german().days; let n = 0; for (let i = 0; i < 7; i++) if (days[addDays(today(), -i)]?.skip) n++; return n; }
 function planToday() { const d = german().days[today()] || {}; return d.skip ? 0 : (d.plan || settings().germanMinutes); }
+
+NOTES = createNotes({ S, rec, save, render: () => render(), esc, today, toast });
 
 /* ---------------------------------------------------------------- NEET */
 function neet() { return { order: null, subjects: {}, ...rec('neet') }; }
@@ -202,7 +206,7 @@ async function boot() {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (S.err || Date.now() - S.lastSnap > 60000)) listen(); });
   } catch (e) { console.warn(e); S.err = 'offline'; render(); }
   setInterval(tick, 1000);
-  setInterval(() => render(), 30000);
+  setInterval(() => { if (S.tab !== 'notes') render(); }, 30000); // don't disturb reading
 }
 // Bump to wipe everything once and start fresh on both phones
 const EPOCH = 3;
@@ -274,17 +278,17 @@ function view() {
   if (!S.me) return pickMe();
   if (!S.loaded) return `<div class="gate"><div class="logo">💞</div><div class="spinner"></div><p class="muted">${S.err ? 'Can’t reach the server — check your internet.' : 'Loading…'}</p></div>`;
   if (S.inSession && session()) return sessionView();
-  const body = { today: todayView, german: germanView, study: studyView, care: careView }[S.tab]();
+  const body = { today: todayView, german: germanView, study: studyView, care: careView, notes: NOTES.view }[S.tab]();
   return `
     <div class="page">
       <header class="top">
-        <div><div class="kicker">${greeting()}</div><h1 class="serif">${{ today: 'Zusammen', german: 'Deutsch', study: 'Study', care: 'Care' }[S.tab]}</h1></div>
+        <div><div class="kicker">${greeting()}</div><h1 class="serif">${{ today: 'Zusammen', german: 'Deutsch', study: 'Study', care: 'Care', notes: 'Notes' }[S.tab]}</h1></div>
         <button class="avatar ${S.me}" data-act="settings" aria-label="Settings">${NAMES[S.me][0]}</button>
       </header>
       ${S.err ? `<p class="warn">${S.err === 'permission-denied' ? '⚠️ Not syncing: the Firebase rules need updating (see the rules Claude gave you).' : '⚠️ Not syncing right now — check your internet. Retrying…'}</p>` : ''}
       ${body}
     </div>
-    <nav class="tabs">${[['today', '🏠', 'Today'], ['german', '🇩🇪', 'German'], ['study', '📚', 'Study'], ['care', '💊', 'Care']].map(([k, i, l]) =>
+    <nav class="tabs">${[['today', '🏠', 'Today'], ['german', '🇩🇪', 'German'], ['study', '📚', 'Study'], ['notes', '📖', 'Notes'], ['care', '💊', 'Care']].map(([k, i, l]) =>
       `<button data-act="tab" data-v="${k}" class="${S.tab === k ? 'on' : ''}"><span>${i}</span>${l}${k === 'care' && careAlert() ? '<i class="dot"></i>' : ''}</button>`).join('')}</nav>`;
 }
 function greeting() {
@@ -1055,6 +1059,7 @@ document.addEventListener('click', (e) => {
   const A = {
     me: () => { localStorage.setItem('zs_me', v); S.me = v; S.studyWho = v; render(); },
     tab: () => { S.tab = v; S.inSession = false; window.scrollTo(0, 0); render(); },
+    nt: () => NOTES.act(v, id),
     close: closeSheet,
     'ov-close': () => $over.classList.remove('show'),
     settings: settingsSheet,

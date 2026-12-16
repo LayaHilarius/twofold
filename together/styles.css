@@ -259,3 +259,45 @@ details summary { cursor: pointer; padding: 6px 0; }
 .rule { font-size: 16px; line-height: 1.5; background: color-mix(in srgb, var(--accent) 10%, transparent); padding: 12px 14px; border-radius: 14px; }
 .make { background: var(--soft); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }
 .make p { font-weight: 600; }
+
+/* ---------------- Notes */
+.nt-hero .btn.primary { flex: none; }
+.nt-sec { font: 700 20px var(--serif); margin: 18px 4px 10px; }
+.nt-topic { padding: 6px 12px; }
+.nt-thead { width: 100%; padding: 10px 4px; }
+.nt-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 4px; border-top: 1px solid var(--line); }
+.nt-tick { width: 24px; height: 24px; flex: none; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; font-size: 13px; font-weight: 700; color: #fff; }
+.nt-tick.on { background: var(--pos); border-color: var(--pos); }
+.nt-title { display: block; font-weight: 600; }
+.nt-idea { display: block; margin-top: 2px; }
+.nt-page { display: flex; flex-direction: column; gap: 12px; }
+.nt-page > .btn.link { align-self: flex-start; }
+.nt-h1 { font-size: 28px; line-height: 1.15; }
+.nt-callout { background: var(--soft); border-left: 4px solid var(--accent); border-radius: 12px; padding: 12px 14px; font-weight: 600; }
+.nt-body { line-height: 1.6; font-size: 16px; }
+.nt-body h2 { font-size: 18px; font-weight: 700; margin: 22px 0 8px; }
+.nt-body h3 { font-size: 16px; font-weight: 700; margin: 16px 0 6px; }
+.nt-body p, .nt-body ul, .nt-body ol { margin: 8px 0; }
+.nt-body li { margin: 4px 0; }
+.nt-body code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--soft); padding: 1px 5px; border-radius: 6px; }
+.nt-body pre { background: var(--soft); padding: 12px; border-radius: 12px; overflow-x: auto; }
+.nt-body pre code { background: none; padding: 0; font-size: 13px; }
+.nt-body table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 14px; margin: 10px 0; }
+.nt-body th, .nt-body td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+.nt-body th { background: var(--soft); }
+.nt-body a { color: var(--accent); text-decoration: underline; }
+.nt-fig { margin: 12px 0; background: #fff; border-radius: 14px; padding: 10px; box-shadow: var(--shadow); overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.nt-fig img { display: block; height: auto; max-width: 100%; margin: 0 auto; }
+.nt-fig.wide img { max-width: none; }
+.nt-fig.wide::after { content: '← swipe to see all →'; display: block; text-align: center; font-size: 12px; color: #7A7480; margin-top: 6px; }
+.nt-fc { display: block; width: 100%; border-top: 1px solid var(--line); padding: 10px 0; }
+.nt-fcq { display: block; font-weight: 600; }
+.nt-fca { display: block; margin-top: 6px; color: var(--muted); }
+.nt-card { min-height: 220px; display: flex; flex-direction: column; justify-content: center; cursor: pointer; }
+.nt-card hr { border: 0; border-top: 1px solid var(--line); width: 100%; }
+.nt-q { font: 700 21px/1.3 var(--serif); }
+.nt-a { font-size: 17px; }
+.nt-again { background: var(--soft); }
+.tabs button { padding: 4px 6px; }
+.nt-page .row .btn.small { white-space: normal; max-width: 48%; text-align: left; }
+.nt-page .row .btn.small:last-child { text-align: right; }
