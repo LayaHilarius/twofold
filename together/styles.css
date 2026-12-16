@@ -261,15 +261,34 @@ details summary { cursor: pointer; padding: 6px 0; }
 .make p { font-weight: 600; }
 
 /* ---------------- Notes */
-.nt-hero .btn.primary { flex: none; }
+.nt-sechead { margin: 18px 0 6px; } .nt-sechead .nt-sec { margin: 0 4px; }
 .nt-sec { font: 700 20px var(--serif); margin: 18px 4px 10px; }
-.nt-topic { padding: 6px 12px; }
-.nt-thead { width: 100%; padding: 10px 4px; }
-.nt-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 4px; border-top: 1px solid var(--line); }
-.nt-tick { width: 24px; height: 24px; flex: none; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; font-size: 13px; font-weight: 700; color: #fff; }
-.nt-tick.on { background: var(--pos); border-color: var(--pos); }
-.nt-title { display: block; font-weight: 600; }
-.nt-idea { display: block; margin-top: 2px; }
+.nt-due { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; }
+.nt-due b, .nt-due .small { display: block; }
+.nt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.nt-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; padding: 14px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow); min-height: 118px; }
+.nt-tile b { font-size: 16px; line-height: 1.25; }
+.nt-tile .bar { width: 100%; margin-top: auto; }
+.nt-tile.empty { opacity: .6; }
+.nt-tile.done .nt-num { background: var(--pos); color: #fff; }
+.nt-ico { font-size: 28px; line-height: 1; }
+.nt-num { width: 28px; height: 28px; border-radius: 50%; background: var(--soft); display: grid; place-items: center; font-size: 13px; font-weight: 700; }
+.nt-toc { display: flex; flex-wrap: wrap; gap: 6px; }
+.nt-toc .chip { font-size: 13px; padding: 5px 10px; }
+.nt-part { display: flex; flex-direction: column; gap: 10px; padding-bottom: 18px; border-bottom: 1px solid var(--line); scroll-margin-top: 12px; }
+.nt-part > .btn { align-self: flex-start; }
+.nt-h2 { font: 700 22px/1.2 var(--serif); margin-top: 8px; }
+/* ---------------- 8-month plan */
+.pl-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.pl-row .tickbox { margin-top: 2px; }
+.pl-row.ok .tickbox { background: var(--pos); border-color: var(--pos); }
+.pl-row.ok .pl-text { color: var(--muted); text-decoration: line-through; }
+.pl-text { font-weight: 600; line-height: 1.35; }
+.pl-link { padding: 4px 0; }
+.pl-slots { display: grid; gap: 8px; margin: 12px 0 4px; }
+.pl-months { display: grid; gap: 10px; margin-top: 6px; }
+.pl-month { padding: 8px 10px; border-radius: 12px; }
+.pl-month.now { background: var(--soft); }
 .nt-page { display: flex; flex-direction: column; gap: 12px; }
 .nt-page > .btn.link { align-self: flex-start; }
 .nt-h1 { font-size: 28px; line-height: 1.15; }

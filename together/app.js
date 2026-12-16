@@ -9,6 +9,7 @@ import { gloss, baseWords } from './words.js';
 import { PATTERNS } from './patterns.js';
 import { SUBJECTS, EXAM_DEFAULT, SOURCE_NOTE, marks } from './neet.js';
 import { createNotes } from './notes.js';
+import { createPlan } from './plan.js';
 
 const NAMES = { laya: 'Laya', abhi: 'Abhi' };
 const OTHER = { laya: 'abhi', abhi: 'laya' };
@@ -99,7 +100,7 @@ function logs() {
   for (const [id, r] of S.recs) if (id.startsWith('log-') && r.entries) for (const [eid, e] of Object.entries(r.entries)) if (e && !e.del) out.push({ eid, mid: id, ...e });
   return out;
 }
-let NOTES = null; // created after the helpers below
+let NOTES = null; let PLANS = null; // created after the helpers below
 const items = (prefix) => [...S.recs.entries()].filter(([id, r]) => id.startsWith(prefix) && !r.del).map(([id, r]) => ({ ...r, id }));
 
 function minsOn(who, date, withLive = true) {
@@ -124,6 +125,7 @@ function skipsThisWeek() { const days = german().days; let n = 0; for (let i = 0
 function planToday() { const d = german().days[today()] || {}; return d.skip ? 0 : (d.plan || settings().germanMinutes); }
 
 NOTES = createNotes({ S, rec, save, render: () => render(), esc, today, toast });
+PLANS = createPlan({ S, rec, save, render: () => render(), esc, today, toast });
 
 /* ---------------------------------------------------------------- NEET */
 function neet() { return { order: null, subjects: {}, ...rec('neet') }; }
@@ -206,7 +208,7 @@ async function boot() {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (S.err || Date.now() - S.lastSnap > 60000)) listen(); });
   } catch (e) { console.warn(e); S.err = 'offline'; render(); }
   setInterval(tick, 1000);
-  setInterval(() => { if (S.tab !== 'notes') render(); }, 30000); // don't disturb reading
+  setInterval(() => { if (!(S.tab === 'study' && NOTES.deep())) render(); }, 30000); // don't disturb reading
 }
 // Bump to wipe everything once and start fresh on both phones
 const EPOCH = 3;
@@ -278,17 +280,17 @@ function view() {
   if (!S.me) return pickMe();
   if (!S.loaded) return `<div class="gate"><div class="logo">💞</div><div class="spinner"></div><p class="muted">${S.err ? 'Can’t reach the server — check your internet.' : 'Loading…'}</p></div>`;
   if (S.inSession && session()) return sessionView();
-  const body = { today: todayView, german: germanView, study: studyView, care: careView, notes: NOTES.view }[S.tab]();
+  const body = { today: todayView, german: germanView, study: studyView, care: careView }[S.tab]();
   return `
     <div class="page">
       <header class="top">
-        <div><div class="kicker">${greeting()}</div><h1 class="serif">${{ today: 'Zusammen', german: 'Deutsch', study: 'Study', care: 'Care', notes: 'Notes' }[S.tab]}</h1></div>
+        <div><div class="kicker">${greeting()}</div><h1 class="serif">${{ today: 'Zusammen', german: 'Deutsch', study: 'Study', care: 'Care' }[S.tab]}</h1></div>
         <button class="avatar ${S.me}" data-act="settings" aria-label="Settings">${NAMES[S.me][0]}</button>
       </header>
       ${S.err ? `<p class="warn">${S.err === 'permission-denied' ? '⚠️ Not syncing: the Firebase rules need updating (see the rules Claude gave you).' : '⚠️ Not syncing right now — check your internet. Retrying…'}</p>` : ''}
       ${body}
     </div>
-    <nav class="tabs">${[['today', '🏠', 'Today'], ['german', '🇩🇪', 'German'], ['study', '📚', 'Study'], ['notes', '📖', 'Notes'], ['care', '💊', 'Care']].map(([k, i, l]) =>
+    <nav class="tabs">${[['today', '🏠', 'Today'], ['german', '🇩🇪', 'German'], ['study', '📚', 'Study'], ['care', '💊', 'Care']].map(([k, i, l]) =>
       `<button data-act="tab" data-v="${k}" class="${S.tab === k ? 'on' : ''}"><span>${i}</span>${l}${k === 'care' && careAlert() ? '<i class="dot"></i>' : ''}</button>`).join('')}</nav>`;
 }
 function greeting() {
@@ -833,6 +835,7 @@ function autoSpeak() {
 /* ---------------- Study */
 function studyView() {
   const who = S.studyWho || S.me;
+  if (who === 'laya' && NOTES.deep()) return NOTES.view();
   const L = live(who); const st = settings(); const goal = st.goals[who]; const m = minsOn(who, today());
   const mine = who === S.me;
   const ws = weekStart();
@@ -852,7 +855,7 @@ function studyView() {
       ${mine ? (L.on ? `<button class="btn primary wide big" data-act="checkout">Check out</button>` : `<button class="btn primary wide big" data-act="checkin">Check in</button>`) : ''}
       ${todays.length ? `<div class="logs">${todays.map((e) => `<div class="logrow"><span>${clock(e.start)}–${clock(e.end)}</span><span class="grow">${esc(subjLabel(who, e))}</span><b>${fmtMins(e.mins)}</b>${mine ? `<button class="x" data-act="log-del" data-mid="${e.mid}" data-eid="${e.eid}" aria-label="Remove">×</button>` : ''}</div>`).join('')}</div>` : ''}
     </section>
-    ${who === 'abhi' ? neetSection(mine) : leetSection(mine)}
+    ${who === 'abhi' ? neetSection(mine) : `${PLANS.todayCard(mine)}${PLANS.progressCard()}${NOTES.home()}${leetSection(mine)}`}
     ${scheduleSection(who, mine)}
     ${todoSection(who, mine)}`;
 }
@@ -1058,8 +1061,9 @@ document.addEventListener('click', (e) => {
   if (el.tagName === 'INPUT') return; // handled on change
   const A = {
     me: () => { localStorage.setItem('zs_me', v); S.me = v; S.studyWho = v; render(); },
-    tab: () => { S.tab = v; S.inSession = false; window.scrollTo(0, 0); render(); },
+    tab: () => { if (v === 'study' && S.tab === 'study' && NOTES.deep()) NOTES.act('home'); S.tab = v; S.inSession = false; window.scrollTo(0, 0); render(); },
     nt: () => NOTES.act(v, id),
+    pl: () => PLANS.act(v, id),
     close: closeSheet,
     'ov-close': () => $over.classList.remove('show'),
     settings: settingsSheet,
@@ -1093,7 +1097,7 @@ document.addEventListener('click', (e) => {
     's-grade': () => grade(el.dataset.ok === '1', +el.dataset.i, +el.dataset.si),
     's-close': () => { save('session', { active: false }); S.inSession = false; stopPresence(); S.tab = 'german'; render(); },
     slip: () => { const s = session(); if (s) save('session', { slips: { [el.dataset.w]: ((s.slips || {})[el.dataset.w] || 0) + 1 } }); },
-    'study-who': () => { S.studyWho = v; render(); },
+    'study-who': () => { S.studyWho = v; if (NOTES.deep()) NOTES.act('home'); render(); },
     checkin: checkinSheet,
     checkout,
     goal: () => formSheet('Daily study goal', [{ name: 'h', label: 'Hours per day', type: 'number', value: settings().goals[S.me] / 60, hint: 'When you reach it, you get a little celebration 🎉' }],

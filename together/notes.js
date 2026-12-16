@@ -13,24 +13,33 @@ function key(s) {
   return 'k' + (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
 }
 
+// tidy names that come from folder names (apis → APIs)
+const NICE = { Apis: 'APIs', Javascript: 'JavaScript', Css: 'CSS', Typescript: 'TypeScript', Dsa: 'DSA' };
+const nice = (t) => String(t || '').split(' ').map((w) => NICE[w] || w).join(' ');
+function tidy(d) {
+  if (!d || !d.pages) return d;
+  d.sections.forEach((s) => { s.name = nice(s.name); });
+  d.pages.forEach((p) => { p.topic = nice(p.topic); });
+  return d;
+}
+
 export function createNotes(ctx) {
   const { S, rec, save, render, esc, today, toast } = ctx;
-  const N = { data: null, loading: false, err: null, view: 'list', pid: null, deck: [], i: 0, flip: false, deckName: '', open: {}, fc: new Set() };
-  try { const c = JSON.parse(localStorage.getItem(CACHE) || 'null'); if (c && c.pages) N.data = c; } catch { /* */ }
+  const N = { data: null, loading: false, err: null, view: 'home', sid: null, topic: null, back: null, deck: [], i: 0, flip: false, deckName: '', open: {}, fc: new Set() };
+  try { const c = JSON.parse(localStorage.getItem(CACHE) || 'null'); if (c && c.pages) N.data = tidy(c); } catch { /* */ }
 
   function load(force) {
     if (N.loading || (N.data && !force && N.fetchedAt && Date.now() - N.fetchedAt < 10 * 60000)) return;
     N.loading = true;
     fetch(SRC, { cache: 'no-cache' }).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then((d) => { N.data = d; N.err = null; N.fetchedAt = Date.now(); try { localStorage.setItem(CACHE, JSON.stringify(d)); } catch { /* full */ } })
-      .catch((e) => { console.warn(e); N.err = 'offline'; })
-      .finally(() => { N.loading = false; if (S.tab === 'notes') render(); });
+      .then((d) => { N.data = tidy(d); N.err = null; N.fetchedAt = Date.now(); try { localStorage.setItem(CACHE, JSON.stringify(d)); } catch { /* full */ } })
+      .catch((e) => { console.warn(e); N.err = 'offline'; N.fetchedAt = Date.now(); })
+      .finally(() => { N.loading = false; if (S.tab === 'study') render(); });
   }
 
   const mine = () => ({ read: {}, cards: {}, ...((rec('notes') || {})[S.me] || {}) });
   const pages = () => (N.data ? N.data.pages : []);
-  const page = (pid) => pages().find((p) => p.id === pid);
-  const cardsOf = (p) => p.cards.map((c) => ({ ...c, k: key(p.id + '|' + c.q), pid: p.id, title: p.title }));
+    const cardsOf = (p) => p.cards.map((c) => ({ ...c, k: key(p.id + '|' + c.q), pid: p.id, title: p.title }));
   const isRead = (p) => !!mine().read[key(p.id)];
   function due() {
     const m = mine(); const t = today();
@@ -38,60 +47,74 @@ export function createNotes(ctx) {
   }
 
   /* ---------------- views */
-  function view() {
+  // Notes live inside Study › Laya: subject cards → subtopic cards → one page per subtopic.
+  const ICON = { 'system-design': '🏗️', dsa: '🧩', javascript: '🟨', react: '⚛️', 'frontend-system-design': '🖥️', css: '🎨', typescript: '🔷' };
+  const sections = () => (N.data ? N.data.sections : []);
+  const secName = (id) => (sections().find((s) => s.id === id) || { name: id }).name;
+  const topicsOf = (sid) => [...new Set(pages().filter((p) => p.section === sid).map((p) => p.topic))];
+  const topicPages = (sid, t) => pages().filter((p) => p.section === sid && p.topic === t);
+  const bar = (d, l) => `<span class="bar thin"><i style="width:${l ? Math.round((d / l) * 100) : 0}%"></i></span>`;
+  const loadingCard = () => `<section class="card center"><p class="muted small">${N.err ? 'Can’t load notes — check your internet.' : 'Loading notes…'}</p></section>`;
+
+  const deep = () => !!N.data && N.view !== 'home';
+
+  function home() {
     if (!N.data && !N.loading && !N.err) load();
-    if (!N.data) return `<section class="card center"><div class="spinner" style="margin:10px auto"></div><p class="muted">${N.err ? 'Can’t load notes — check your internet.' : 'Loading notes…'}</p></section>`;
-    if (N.view === 'page' && page(N.pid)) return pageView(page(N.pid));
+    if (!N.data) return `<h2 class="nt-sec">Notes</h2>${loadingCard()}`;
+    if (!N.fetchedAt && !N.loading) load();
+    const d = due();
+    return `<div class="row between nt-sechead"><h2 class="nt-sec">Notes</h2><button class="btn link small" data-act="nt" data-v="refresh">${N.loading ? 'Updating…' : '↻'}</button></div>
+      ${d.length ? `<button class="card nt-due" data-act="nt" data-v="rev-due"><span class="grow"><b>🃏 ${d.length} flashcard${d.length > 1 ? 's' : ''} to revise</b><span class="small muted">From pages you’ve read</span></span><span class="btn primary small">Start</span></button>` : ''}
+      <div class="nt-grid">${sections().map((s) => {
+        const ps = pages().filter((p) => p.section === s.id); const r = ps.filter(isRead).length;
+        return `<button class="nt-tile ${ps.length ? '' : 'empty'}" data-act="nt" data-v="subject" data-id="${esc(s.id)}">
+          <span class="nt-ico">${ICON[s.id] || '📘'}</span><b>${esc(s.name)}</b>
+          <span class="small muted">${ps.length ? `${topicsOf(s.id).length} topics · ${r}/${ps.length} read` : 'Notes come as you learn'}</span>
+          ${ps.length ? bar(r, ps.length) : ''}</button>`; }).join('')}</div>`;
+  }
+
+  function view() {
+    if (!N.data) return loadingCard();
     if (N.view === 'cards' && N.deck.length) return cardView();
-    return listView();
+    if (N.view === 'topic' && topicPages(N.sid, N.topic).length) return topicView();
+    return subjectView();
   }
 
-  function listView() {
-    const d = due(); const all = pages(); const readN = all.filter(isRead).length;
-    const secs = N.data.sections.filter((s) => all.some((p) => p.section === s.id));
-    const out = [`<section class="card nt-hero">
-      <div class="row between"><div><div class="kicker">Revise</div><div class="h2">${d.length ? `${d.length} card${d.length > 1 ? 's' : ''} due today` : 'Nothing due today'}</div></div>
-      ${d.length ? `<button class="btn primary" data-act="nt" data-v="rev-due">Start</button>` : ''}</div>
-      <p class="muted small">${readN} of ${all.length} pages read. Cards from pages you’ve read come back after 1, 3, 7, 14, 30 days.</p>
-    </section>`];
-    for (const s of secs) {
-      const ps = all.filter((p) => p.section === s.id);
-      const topics = [...new Set(ps.map((p) => p.topic))];
-      out.push(`<h2 class="nt-sec">${esc(s.name)}</h2>`);
-      for (const t of topics) {
-        const tp = ps.filter((p) => p.topic === t); const done = tp.filter(isRead).length;
-        const open = N.open[s.id + t] ?? done < tp.length;
-        out.push(`<section class="card nt-topic">
-          <button class="row between nt-thead" data-act="nt" data-v="toggle" data-id="${esc(s.id + t)}">
-            <span class="h2">${esc(t)}</span><span class="muted small">${done}/${tp.length} ${open ? '▾' : '▸'}</span></button>
-          ${open ? tp.map((p) => `<button class="nt-row" data-act="nt" data-v="open" data-id="${esc(p.id)}">
-              <span class="nt-tick ${isRead(p) ? 'on' : ''}">${isRead(p) ? '✓' : ''}</span>
-              <span class="grow"><span class="nt-title">${esc(p.title)}</span>${p.idea ? `<span class="muted small nt-idea">${esc(p.idea)}</span>` : ''}</span>
-              <span class="muted">›</span></button>`).join('') : ''}
-          ${open && tp.some((p) => p.cards.length) ? `<button class="btn link small" data-act="nt" data-v="rev-topic" data-id="${esc(s.id + '|' + t)}">🃏 Flashcards for ${esc(t)}</button>` : ''}
-        </section>`);
-      }
-    }
-    out.push(`<p class="muted small center">Notes come from github.com/LayaHilarius/study-notes · <button class="btn link small" data-act="nt" data-v="refresh">${N.loading ? 'Updating…' : 'Check for new notes'}</button></p>`);
-    return out.join('');
-  }
-
-  function pageView(p) {
-    const list = pages().filter((x) => x.section === p.section); const i = list.indexOf(p);
-    const next = list[i + 1]; const prev = list[i - 1];
-    const read = isRead(p);
+  function subjectView() {
+    const sid = N.sid; const ts = topicsOf(sid);
     return `<div class="nt-page">
-      <button class="btn link small" data-act="nt" data-v="list">‹ All notes</button>
-      <div class="kicker mt">${esc(p.topic)}</div>
-      <h2 class="nt-h1 serif">${esc(p.title)}</h2>
-      ${p.idea ? `<p class="nt-callout">${esc(p.idea)}</p>` : ''}
-      <article class="nt-body">${p.html}</article>
-      ${p.cards.length ? `<section class="card"><div class="row between"><h3 class="h2">Flashcards</h3><button class="btn link small" data-act="nt" data-v="rev-page" data-id="${esc(p.id)}">Practise ›</button></div>
-        ${p.cards.map((c, j) => `<button class="nt-fc" data-act="nt" data-v="fc" data-id="${j}"><span class="nt-fcq">${N.fc.has(p.id + j) ? '▾' : '▸'} ${esc(c.q)}</span>${N.fc.has(p.id + j) ? `<span class="nt-fca">${esc(c.a)}</span>` : ''}</button>`).join('')}</section>` : ''}
-      <button class="btn ${read ? '' : 'primary'} wide big" data-act="nt" data-v="read" data-id="${esc(p.id)}">${read ? '✓ Read' : 'Mark as read'}</button>
+      <button class="btn link small" data-act="nt" data-v="home">‹ Study</button>
+      <h2 class="nt-h1 serif">${ICON[sid] || '📘'} ${esc(secName(sid))}</h2>
+      ${ts.length ? `<div class="nt-grid">${ts.map((t, i) => {
+        const tp = topicPages(sid, t); const r = tp.filter(isRead).length;
+        return `<button class="nt-tile ${r === tp.length ? 'done' : ''}" data-act="nt" data-v="topic" data-id="${esc(t)}">
+          <span class="nt-num">${r === tp.length ? '✓' : i + 1}</span><b>${esc(t)}</b>
+          <span class="small muted">${tp.length} part${tp.length > 1 ? 's' : ''} · ${r}/${tp.length} read</span>${bar(r, tp.length)}</button>`; }).join('')}</div>`
+        : '<section class="card"><p class="muted">No notes here yet. They get added as you finish each video or course.</p></section>'}
+      ${ts.length ? `<button class="btn wide mt" data-act="nt" data-v="rev-sub">🃏 All ${esc(secName(sid))} flashcards</button>` : ''}
+    </div>`;
+  }
+
+  function topicView() {
+    const sid = N.sid; const t = N.topic; const tp = topicPages(sid, t);
+    const ts = topicsOf(sid); const i = ts.indexOf(t); const next = ts[i + 1]; const prev = ts[i - 1];
+    const cards = tp.flatMap(cardsOf);
+    return `<div class="nt-page">
+      <button class="btn link small" data-act="nt" data-v="subject" data-id="${esc(sid)}">‹ ${esc(secName(sid))}</button>
+      <div class="kicker mt">${esc(secName(sid))} · ${i + 1} of ${ts.length}</div>
+      <h2 class="nt-h1 serif">${esc(t)}</h2>
+      ${tp.length > 1 ? `<div class="nt-toc">${tp.map((p, j) => `<a href="#nt-${j}" class="chip small">${isRead(p) ? '✓ ' : ''}${esc(p.title)}</a>`).join('')}</div>` : ''}
+      ${tp.map((p, j) => `<section class="nt-part" id="nt-${j}">
+        <h3 class="nt-h2">${esc(p.title)}</h3>
+        ${p.idea ? `<p class="nt-callout">${esc(p.idea)}</p>` : ''}
+        <article class="nt-body">${p.html}</article>
+        <button class="btn ${isRead(p) ? '' : 'primary'} small" data-act="nt" data-v="read" data-id="${esc(p.id)}">${isRead(p) ? '✓ Read' : 'Mark as read'}</button>
+      </section>`).join('')}
+      ${cards.length ? `<section class="card mt"><div class="row between"><h3 class="h2">Flashcards</h3><button class="btn link small" data-act="nt" data-v="rev-topic">Practise ›</button></div>
+        ${cards.map((c) => `<button class="nt-fc" data-act="nt" data-v="fc" data-id="${c.k}"><span class="nt-fcq">${N.fc.has(c.k) ? '▾' : '▸'} ${esc(c.q)}</span>${N.fc.has(c.k) ? `<span class="nt-fca">${esc(c.a)}</span>` : ''}</button>`).join('')}</section>` : ''}
       <div class="row between mt">
-        ${prev ? `<button class="btn link small" data-act="nt" data-v="open" data-id="${esc(prev.id)}">‹ ${esc(prev.title)}</button>` : '<span></span>'}
-        ${next ? `<button class="btn link small" data-act="nt" data-v="open" data-id="${esc(next.id)}">${esc(next.title)} ›</button>` : ''}
+        ${prev ? `<button class="btn link small" data-act="nt" data-v="topic" data-id="${esc(prev)}">‹ ${esc(prev)}</button>` : '<span></span>'}
+        ${next ? `<button class="btn link small" data-act="nt" data-v="topic" data-id="${esc(next)}">${esc(next)} ›</button>` : ''}
       </div>
     </div>`;
   }
@@ -99,7 +122,7 @@ export function createNotes(ctx) {
   function cardView() {
     const c = N.deck[N.i];
     return `<div class="nt-page">
-      <div class="row between"><button class="btn link small" data-act="nt" data-v="list">‹ Stop</button><span class="muted small">${esc(N.deckName)} · ${N.i + 1} / ${N.deck.length}</span></div>
+      <div class="row between"><button class="btn link small" data-act="nt" data-v="stop">‹ Stop</button><span class="muted small">${esc(N.deckName)} · ${N.i + 1} / ${N.deck.length}</span></div>
       <section class="card nt-card" data-act="nt" data-v="flip">
         <div class="kicker">${esc(c.title)}</div>
         <p class="nt-q">${esc(c.q)}</p>
@@ -113,14 +136,17 @@ export function createNotes(ctx) {
   /* ---------------- actions */
   function startDeck(cards, name) {
     if (!cards.length) { toast('No cards here yet'); return; }
+    N.back = N.view === 'cards' ? N.back : N.view;
     N.deck = cards.sort(() => Math.random() - 0.5); N.i = 0; N.flip = false; N.deckName = name; N.view = 'cards';
     window.scrollTo(0, 0); render();
   }
+  const go = (v) => { N.view = v; window.scrollTo(0, 0); render(); };
   function act(v, id) {
-    if (v === 'fc') { const k = N.pid + id; N.fc.has(k) ? N.fc.delete(k) : N.fc.add(k); render(); return; }
-    if (v === 'open') { N.view = 'page'; N.pid = id; window.scrollTo(0, 0); render(); return; }
-    if (v === 'list') { N.view = 'list'; render(); return; }
-    if (v === 'toggle') { N.open[id] = !(N.open[id] ?? true); render(); return; }
+    if (v === 'fc') { N.fc.has(id) ? N.fc.delete(id) : N.fc.add(id); render(); return; }
+    if (v === 'home') { go('home'); return; }
+    if (v === 'subject') { N.sid = id; go('subject'); return; }
+    if (v === 'topic') { N.topic = id; go('topic'); return; }
+    if (v === 'stop') { N.deck = []; go(N.back || 'home'); return; }
     if (v === 'refresh') { load(true); render(); return; }
     if (v === 'read') {
       const k = key(id); const was = !!mine().read[k];
@@ -129,8 +155,8 @@ export function createNotes(ctx) {
       return;
     }
     if (v === 'rev-due') { startDeck(due(), 'Due today'); return; }
-    if (v === 'rev-page') { const p = page(id); if (p) startDeck(cardsOf(p), p.title); return; }
-    if (v === 'rev-topic') { const [s, t] = id.split('|'); startDeck(pages().filter((p) => p.section === s && p.topic === t).flatMap(cardsOf), t); return; }
+    if (v === 'rev-sub') { startDeck(pages().filter((p) => p.section === N.sid).flatMap(cardsOf), secName(N.sid)); return; }
+    if (v === 'rev-topic') { startDeck(topicPages(N.sid, N.topic).flatMap(cardsOf), N.topic); return; }
     if (v === 'flip') { if (!N.flip) { N.flip = true; render(); } return; }
     if (v === 'grade') {
       const c = N.deck[N.i]; const st = mine().cards[c.k] || { b: -1 };
@@ -139,8 +165,8 @@ export function createNotes(ctx) {
       const d = new Date(); d.setDate(d.getDate() + days);
       const dueOn = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       save('notes', { [S.me]: { cards: { [c.k]: { b, due: dueOn } } } });
-      if (N.i + 1 < N.deck.length) { N.i++; N.flip = false; render(); } else { N.view = 'list'; N.deck = []; toast('Deck done — gut gemacht! 🎉'); render(); }
+      if (N.i + 1 < N.deck.length) { N.i++; N.flip = false; render(); } else { N.deck = []; toast('Deck done — gut gemacht! 🎉'); go(N.back || 'home'); }
     }
   }
-  return { view, act, load, dueCount: () => (N.data ? due().length : 0) };
+  return { view, home, deep, act, load, dueCount: () => (N.data ? due().length : 0) };
 }
