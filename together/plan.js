@@ -5,7 +5,7 @@ import { PLAN } from './plan-laya.js';
 
 const SLOT = { m: ['🌅', 'Morning · DSA'], o: ['💼', 'Office'], n: ['🌙', 'Night'] };
 const MONTHS = {
-  '2026-12': 'System design videos', '2027-01': 'HTML + CSS, DSA basics', '2027-02': 'JavaScript', '2027-03': 'JS internals + TypeScript',
+  '2026-12': 'System design videos + DSA basics', '2027-01': 'HTML + CSS, DSA basics', '2027-02': 'JavaScript', '2027-03': 'JS internals + TypeScript',
   '2027-04': 'React', '2027-05': 'Machine coding, testing, Node, SQL', '2027-06': 'Next.js + capstone', '2027-07': 'Performance + frontend system design',
   '2027-08': 'Company practice, resume, mocks',
 };
