@@ -19,7 +19,7 @@ export function createPlan(ctx) {
   // simply stay first in line; finish a day early and you can pull the next one in.
   const { S, rec, save, esc, today, toast } = ctx;
   const P = { more: false, sunday: false, months: false, moreOn: null };
-  const isContest = (text) => /^LeetCode weekly contest/.test(text);
+  const isContest = (text) => /LeetCode weekly contest/.test(text);
   const DAYS = PLAN.map((day) => ({ d: day.d, w: day.w, t: day.t.filter(([, text]) => !isContest(text)).map(([s, text, link]) => ({ d: day.d, s, text, link, k: key(day.d, s) })) }))
     .filter((day) => day.t.length);
   const ALL = DAYS.flatMap((day) => day.t);
